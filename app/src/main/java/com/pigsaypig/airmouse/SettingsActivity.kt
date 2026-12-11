@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -151,6 +152,11 @@ class SettingsActivity : Activity(), HidController.Listener {
         super.onStop()
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        MotionController.onScreenTouch(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onLog(line: String) { logView.append("$line\n") }
 
     override fun onStatus(text: String, level: Level) {
@@ -164,8 +170,8 @@ class SettingsActivity : Activity(), HidController.Listener {
         override fun run() {
             liveView.text = String.format(
                 Locale.US,
-                "noise  %5.2f\npinch  %5.2f / thr %.2f\npinches %d\nturn   %5.1f / thr %.1f\nturns  %d",
-                eng.noiseLevel, eng.lastPinchPeak, s.pinchThreshold, eng.pinchCount,
+                "noise  %5.2f\npinch  %5.2f / thr %.2f\npinches %d  gap %d ms\nturn   %5.1f / thr %.1f\nturns  %d",
+                eng.noiseLevel, eng.lastPinchPeak, s.pinchThreshold, eng.pinchCount, eng.lastPinchGapMs.toInt(),
                 eng.lastTurnPeak, s.turnThreshold, eng.turnCount
             )
             ui.postDelayed(this, 250)

@@ -66,6 +66,8 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         const val GAIN_RAMP_RATE = 1.5f
         const val NOISE_DECAY = 0.9965f
         const val GRAVITY_LP = 0.05f
+        /** Ignore pinches / freeze pointer this long after a finger leaves the screen. */
+        const val TOUCH_SUPPRESS_MS = 200.0
 
         /**
          * Picks a pinch threshold between the resting noise and the weakest
@@ -99,6 +101,23 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     /** Max accel change since [resetRecentPeak]. */
     @Volatile var recentPeak = 0f; private set
     @Volatile var lastRoll = 0f; private set
+    /** Time between the last two detected pinches (ms), -1 if none yet. */
+    @Volatile var lastPinchGapMs = -1.0; private set
+    private var lastPinchT = -1e9
+
+    // ------------------------------------------------------ screen touch
+
+    /** A finger on the watch screen jolts the watch: no pinches, no motion. */
+    @Volatile private var touchDown = false
+    @Volatile private var touchSuppressUntil = -1.0
+
+    /** Call on touch down/up. [nowMs] must use the sensor clock (elapsedRealtime). */
+    fun setTouch(down: Boolean, nowMs: Double) {
+        touchDown = down
+        if (!down) touchSuppressUntil = nowMs + TOUCH_SUPPRESS_MS
+    }
+
+    private fun touchSuppressed(t: Double) = touchDown || t < touchSuppressUntil
 
     fun resetRecentPeak() { recentPeak = 0f }
 
@@ -202,7 +221,9 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         }
 
         val turning = turnLocked || abs(lastRoll) > settings.turnThreshold * 0.5f
-        if (!inPinch && !calibrating && settings.pinchEnabled && tMs >= pinchRefractoryUntil &&
+        if (touchSuppressed(tMs)) {
+            pendingClick = false
+        } else if (!inPinch && !calibrating && settings.pinchEnabled && tMs >= pinchRefractoryUntil &&
             d > settings.pinchThreshold && !turning && lastGyroMag < PINCH_MAX_GYRO
         ) {
             onPinch(tMs, d)
@@ -226,6 +247,8 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
 
     private fun onPinch(t: Double, d: Float) {
         pinchCount++
+        if (lastPinchT > -1e8) lastPinchGapMs = t - lastPinchT
+        lastPinchT = t
         inPinch = true
         pinchStart = t
         pinchPeakTmp = d
@@ -272,7 +295,11 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
 
         if (!pointing) return
 
-        if (tMs < freezeUntil) {
+        if (touchSuppressed(tMs)) {
+            pending.clear()
+            fracX = 0f; fracY = 0f
+            smYaw = 0f; smPitch = 0f
+        } else if (tMs < freezeUntil) {
             smYaw = 0f; smPitch = 0f
         } else {
             smYaw += SMOOTHING * (yaw - smYaw)

@@ -187,6 +187,42 @@ class MotionEngineTest {
     }
 
     @Test
+    fun screenTouchIsNotAPinchAndFreezesPointer() {
+        eng.setTouch(true, t)
+        step(wz = 2f, az = 9.81f + 15f) // finger presses screen
+        repeat(20) { step(wz = 2f) }
+        eng.setTouch(false, t)
+        step(wz = 2f, az = 9.81f - 15f) // finger lifts: jolt
+        repeat(10) { step(wz = 2f) }    // still inside the 200 ms suppress window
+        still(600)
+        assertTrue(rec.clicks.isEmpty())
+        assertEquals(0, eng.pinchCount)
+        assertEquals(0, rec.dx)
+    }
+
+    @Test
+    fun touchDropsPendingClick() {
+        pinch()
+        still(50)
+        eng.setTouch(true, t)
+        still(100)
+        eng.setTouch(false, t)
+        still(500)
+        assertTrue(rec.clicks.isEmpty())
+    }
+
+    @Test
+    fun pinchesWorkAgainAfterTouch() {
+        eng.setTouch(true, t)
+        still(50)
+        eng.setTouch(false, t)
+        still(300)
+        pinch()
+        still(500)
+        assertEquals(listOf(MotionEngine.LEFT), rec.clicks)
+    }
+
+    @Test
     fun suggestThreshold() {
         assertNull(MotionEngine.suggestPinchThreshold(0.5f, listOf(5f, 6f)))
         val thr = MotionEngine.suggestPinchThreshold(0.5f, listOf(5f, 6f, 7f, 8f, 9f))

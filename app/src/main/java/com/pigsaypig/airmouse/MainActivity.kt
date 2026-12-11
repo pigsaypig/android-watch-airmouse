@@ -176,6 +176,11 @@ class MainActivity : Activity() {
     }
 
     // Crown → scroll wheel on the host.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        MotionController.onScreenTouch(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
         if (ev.action == MotionEvent.ACTION_SCROLL && ev.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
             crownAcc += ev.getAxisValue(MotionEvent.AXIS_SCROLL)

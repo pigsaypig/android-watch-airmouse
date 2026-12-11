@@ -92,6 +92,16 @@ object MotionController : SensorEventListener {
         HidController.postDelayed(30) { HidController.send(0, 0, 0, 0, quiet = true) }
     }
 
+    /** Tells the engine a finger is on the screen (screen taps jolt the watch like a pinch). */
+    fun onScreenTouch(ev: android.view.MotionEvent) {
+        val now = android.os.SystemClock.elapsedRealtimeNanos() / 1_000_000.0
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> engine.setTouch(true, now)
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> engine.setTouch(false, now)
+        }
+    }
+
     fun scrollFromCrown(steps: Int) {
         HidController.send(0, 0, 0, steps, quiet = true)
     }
