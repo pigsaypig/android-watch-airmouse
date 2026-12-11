@@ -223,6 +223,30 @@ class MotionEngineTest {
     }
 
     @Test
+    fun fastOutSlowBackReturnsToStart() {
+        // 0.5 rad right quickly (2 rad/s), then back slowly (0.25 rad/s).
+        repeat(50) { step(wz = -2f) }
+        still(100)
+        val out = rec.dx
+        assertTrue("out=$out", out > 500)
+        repeat(400) { step(wz = 0.25f) }
+        still(100)
+        assertTrue("net=${rec.dx} out=$out", kotlin.math.abs(rec.dx) <= out * 0.03)
+    }
+
+    @Test
+    fun distanceIsProportionalToAngleNotSpeed() {
+        repeat(50) { step(wz = 2f) }    // 0.5 rad fast
+        still(100)
+        val fast = -rec.dx
+        rec.dx = 0
+        repeat(400) { step(wz = 0.25f) } // 0.5 rad slow
+        still(100)
+        val slow = -rec.dx
+        assertTrue("fast=$fast slow=$slow", kotlin.math.abs(fast - slow) <= fast * 0.03)
+    }
+
+    @Test
     fun suggestThreshold() {
         assertNull(MotionEngine.suggestPinchThreshold(0.5f, listOf(5f, 6f)))
         val thr = MotionEngine.suggestPinchThreshold(0.5f, listOf(5f, 6f, 7f, 8f, 9f))

@@ -61,9 +61,11 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         const val FREEZE_AFTER_TURN_MS = 150.0
         const val DEADZONE = 0.02f
         const val SMOOTHING = 0.5f
-        const val BASE_GAIN = 900f
-        const val EXTRA_GAIN = 1800f
-        const val GAIN_RAMP_RATE = 1.5f
+        /**
+         * Counts per radian at speed 1.0. Strictly linear (no acceleration):
+         * the same wrist angle always moves the pointer the same distance.
+         */
+        const val GAIN = 1500f
         const val NOISE_DECAY = 0.9965f
         const val GRAVITY_LP = 0.05f
         /** Ignore pinches / freeze pointer this long after a finger leaves the screen. */
@@ -304,10 +306,12 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         } else {
             smYaw += SMOOTHING * (yaw - smYaw)
             smPitch += SMOOTHING * (pitch - smPitch)
-            val y = deadzone(smYaw)
-            val p = deadzone(smPitch)
-            val rate = hypot(y, p)
-            val gain = settings.speed * (BASE_GAIN + EXTRA_GAIN * min(rate / GAIN_RAMP_RATE, 1f))
+            // Stillness gate: below the noise floor send nothing, above it pass
+            // the full rate (no subtraction, so slow and fast moves stay equal).
+            val still = hypot(smYaw, smPitch) < DEADZONE
+            val y = if (still) 0f else smYaw
+            val p = if (still) 0f else smPitch
+            val gain = settings.speed * GAIN
             fracX += -y * gain * dt * (if (settings.invertX) -1f else 1f)
             fracY += p * gain * dt * (if (settings.invertY) -1f else 1f)
         }
@@ -325,7 +329,6 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         }
     }
 
-    private fun deadzone(v: Float): Float = sign(v) * max(0f, abs(v) - DEADZONE)
 
     private fun handleTurn(t: Double, roll: Float, yaw: Float, pitch: Float) {
         val absRoll = abs(roll)
