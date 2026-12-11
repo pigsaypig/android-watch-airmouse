@@ -23,6 +23,9 @@ jobs:
         with:
           gradle-version: "8.14.3"
 
+      - name: Unit tests (motion engine)
+        run: gradle :core:test
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace
 

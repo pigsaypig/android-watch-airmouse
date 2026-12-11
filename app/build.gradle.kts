@@ -11,8 +11,8 @@ android {
         applicationId = "com.pigsaypig.airmouse"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2-hidtest"
+        versionCode = 3
+        versionName = "0.3"
     }
 
     // Fixed throwaway debug key, committed on purpose so every CI build has the
@@ -34,4 +34,8 @@ android {
 
 kotlin {
     jvmToolchain(17)
+}
+
+dependencies {
+    implementation(project(":core"))
 }

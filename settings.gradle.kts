@@ -5,4 +5,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "WatchAirMouse"
-include(":app")
+include(":app", ":core")

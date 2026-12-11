@@ -48,10 +48,10 @@ object HidController {
     private var appContext: Context? = null
     var adapter: BluetoothAdapter? = null
         private set
-    private var hid: BluetoothHidDevice? = null
-    var host: BluetoothDevice? = null
+    @Volatile private var hid: BluetoothHidDevice? = null
+    @Volatile var host: BluetoothDevice? = null
         private set
-    var registered = false
+    @Volatile var registered = false
         private set
     private var running = false
     private var retries = 0
@@ -181,6 +181,7 @@ object HidController {
                 log("Registered as Bluetooth mouse", Level.OK)
                 status("Ready. Pair or connect a device", Level.OK)
                 pluggedDevice?.let { log("Last host: ${label(it)}") }
+                reconnectLastHost(pluggedDevice)
             } else {
                 host = null
                 log("Mouse app unregistered", Level.WARN)
@@ -205,7 +206,9 @@ object HidController {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     host = device
-                    log("Host connected. Try the Nudge button", Level.OK)
+                    log("Host connected", Level.OK)
+                    appContext?.getSharedPreferences("hid", Context.MODE_PRIVATE)?.edit()
+                        ?.putString("lastHost", device.address)?.apply()
                     status("Connected: ${label(device)}", Level.OK)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> if (host == device || host == null) {
@@ -229,6 +232,22 @@ object HidController {
         }
     }
 
+    /** Reconnects to the most recently used host after (re)registration. */
+    private fun reconnectLastHost(plugged: BluetoothDevice?) {
+        if (host != null) return
+        val addr = appContext?.getSharedPreferences("hid", Context.MODE_PRIVATE)?.getString("lastHost", null)
+        val target = plugged ?: try {
+            adapter?.bondedDevices?.firstOrNull { it.address == addr }
+        } catch (e: Exception) { null }
+        if (target != null) {
+            log("Reconnecting to ${label(target)}…")
+            connect(target)
+        }
+    }
+
+    val isConnected get() = host != null
+    val hostName: String? get() = host?.let { label(it) }
+
     fun label(d: BluetoothDevice): String = try { d.name ?: d.address } catch (e: Exception) { d.address }
 
     // ----------------------------------------------------------- connecting
@@ -247,18 +266,30 @@ object HidController {
 
     // -------------------------------------------------------------- reports
 
-    fun send(buttons: Int, dx: Int, dy: Int, wheel: Int): Boolean {
+    private var lastFailLog = 0L
+
+    /** Sends one mouse report. Quiet mode (fast path) never floods the log. */
+    fun send(buttons: Int, dx: Int, dy: Int, wheel: Int, quiet: Boolean = false): Boolean {
         val h = hid
         val d = host
-        if (h == null || d == null) { log("Not connected to a host", Level.WARN); return false }
+        if (h == null || d == null) {
+            if (!quiet) log("Not connected to a host", Level.WARN)
+            return false
+        }
         val report = byteArrayOf(
             buttons.toByte(),
             dx.coerceIn(-127, 127).toByte(),
             dy.coerceIn(-127, 127).toByte(),
             wheel.coerceIn(-127, 127).toByte()
         )
-        val ok = h.sendReport(d, REPORT_ID, report)
-        if (!ok) log("sendReport returned false", Level.FAIL)
+        val ok = try { h.sendReport(d, REPORT_ID, report) } catch (e: Exception) { false }
+        if (!ok) {
+            val now = System.currentTimeMillis()
+            if (!quiet || now - lastFailLog > 5000) {
+                lastFailLog = now
+                log("sendReport failed", Level.FAIL)
+            }
+        }
         return ok
     }
 

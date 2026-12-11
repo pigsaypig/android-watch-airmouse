@@ -3,26 +3,25 @@
 A Wear OS app (target: Pixel Watch 4) that turns the watch into a Bluetooth air mouse
 for Windows, Android, macOS and iPad: no software needed on the host.
 
-## Status: Phase 0, HID feasibility test
+## Status: v0.3, first motion version
 
-The current app only checks whether the watch can act as a Bluetooth mouse.
-It shows each step on screen:
-
-1. Bluetooth on
-2. HID Device profile available  ← the big unknown on Wear OS
-3. Registered as a mouse
-4. A host connects
-5. Test buttons (nudge, square, click, scroll) move the host's pointer
-
-## Planned controls (Phase 1)
+Phase 0 proved the Pixel Watch 4 can act as a Bluetooth HID mouse (works with a Windows PC).
 
 | Action | Input |
 |---|---|
-| Move pointer | Gyro "laser pointer" |
-| Left click | Single pinch |
+| Start / pause pointing | Hold the watch screen |
+| Move pointer | Rotate wrist/arm like a laser pointer (gyro, gravity-relative) |
+| Left click | Single pinch (or tap the screen) |
 | Right click | Double pinch |
-| Scroll up / down | Quick wrist turn outward / inward |
-| Fallback | Tap screen to click |
+| Scroll up / down | Quick wrist turn outward / inward (or the crown) |
+
+Settings (on the watch) has a live sensor readout, pinch calibration, speed,
+thresholds and invert switches.
+
+## Layout
+
+- `core/`: pure Kotlin motion engine (pointer math, pinch and wrist-turn detection) with JVM unit tests
+- `app/`: Wear OS app: Bluetooth HID mouse (`HidController`), foreground service, sensors (`MotionController`), screens
 
 ## Getting the APK
 

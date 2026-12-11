@@ -39,11 +39,13 @@ class HidService : Service() {
         }
         startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         HidController.log("Foreground service running", HidController.Level.OK)
+        MotionController.init(this)
         HidController.start(this)
         return START_STICKY
     }
 
     override fun onDestroy() {
+        MotionController.shutdown()
         HidController.stop()
         super.onDestroy()
     }
