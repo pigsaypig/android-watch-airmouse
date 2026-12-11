@@ -4,88 +4,32 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothHidDevice
-import android.bluetooth.BluetoothHidDeviceAppSdpSettings
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
 import android.view.Gravity
-import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.pigsaypig.airmouse.HidController.Level
 
 /**
- * Phase 0: Bluetooth HID feasibility test.
- *
- * Checks, step by step and on screen, whether this watch can act as a
- * Bluetooth mouse: HID Device profile available -> app registered ->
- * host connects -> mouse reports move the pointer.
+ * Phase 0b: Bluetooth HID test screen. The HID registration itself lives in
+ * [HidController], kept alive by the [HidService] foreground service.
  */
 @SuppressLint("MissingPermission")
-class MainActivity : Activity() {
-
-    private val tag = "AirMouseTest"
-    private val handler = Handler(Looper.getMainLooper())
+class MainActivity : Activity(), HidController.Listener {
 
     private lateinit var logView: TextView
     private lateinit var statusView: TextView
     private lateinit var deviceList: LinearLayout
-
-    private var adapter: BluetoothAdapter? = null
-    private var hid: BluetoothHidDevice? = null
-    private var host: BluetoothDevice? = null
-    private var registered = false
-
-    // ---- HID mouse report descriptor (report ID 1: 3 buttons, X, Y, wheel) ----
-    private val reportId = 1
-    private val mouseDescriptor = byteArrayOf(
-        0x05, 0x01,             // Usage Page (Generic Desktop)
-        0x09, 0x02,             // Usage (Mouse)
-        0xA1.toByte(), 0x01,    // Collection (Application)
-        0x85.toByte(), 0x01,    //   Report ID (1)
-        0x09, 0x01,             //   Usage (Pointer)
-        0xA1.toByte(), 0x00,    //   Collection (Physical)
-        0x05, 0x09,             //     Usage Page (Buttons)
-        0x19, 0x01,             //     Usage Minimum (1)
-        0x29, 0x03,             //     Usage Maximum (3)
-        0x15, 0x00,             //     Logical Minimum (0)
-        0x25, 0x01,             //     Logical Maximum (1)
-        0x95.toByte(), 0x03,    //     Report Count (3)
-        0x75, 0x01,             //     Report Size (1)
-        0x81.toByte(), 0x02,    //     Input (Data, Var, Abs)
-        0x95.toByte(), 0x01,    //     Report Count (1)
-        0x75, 0x05,             //     Report Size (5)
-        0x81.toByte(), 0x03,    //     Input (Const) padding
-        0x05, 0x01,             //     Usage Page (Generic Desktop)
-        0x09, 0x30,             //     Usage (X)
-        0x09, 0x31,             //     Usage (Y)
-        0x09, 0x38,             //     Usage (Wheel)
-        0x15, 0x81.toByte(),    //     Logical Minimum (-127)
-        0x25, 0x7F,             //     Logical Maximum (127)
-        0x75, 0x08,             //     Report Size (8)
-        0x95.toByte(), 0x03,    //     Report Count (3)
-        0x81.toByte(), 0x06,    //     Input (Data, Var, Rel)
-        0xC0.toByte(),          //   End Collection
-        0xC0.toByte()           // End Collection
-    )
-
-    // ------------------------------------------------------------------ UI
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,18 +43,15 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(sidePad, topPad, sidePad, topPad * 2)
         }
-
         root.addView(TextView(this).apply {
-            text = "Air Mouse\nHID test"
+            text = "Air Mouse\nHID test v0.2"
             textSize = 16f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
         })
         statusView = TextView(this).apply {
-            text = "Starting…"
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.YELLOW)
             setPadding(0, 8, 0, 8)
         }
         root.addView(statusView)
@@ -123,7 +64,9 @@ class MainActivity : Activity() {
         root.addView(button("Draw square") { drawSquare() })
         root.addView(button("Left click") { click() })
         root.addView(button("Scroll down") { scroll(-3) })
-        root.addView(button("Disconnect") { disconnect() })
+        root.addView(button("Disconnect") { HidController.disconnect() })
+        root.addView(button("Re-register mouse") { HidController.register() })
+        root.addView(button("Stop service") { HidService.stop(this) })
 
         root.addView(TextView(this).apply {
             text = "— Log —"
@@ -146,27 +89,60 @@ class MainActivity : Activity() {
         setContentView(scroll)
         scroll.requestFocus() // lets the crown scroll the page
 
-        log("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.MODEL}")
-        checkSensors()
+        if (HidController.history.isEmpty()) {
+            HidController.log("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MODEL}")
+            logSensors()
+        }
 
-        val needed = arrayOf(
+        val wanted = mutableListOf(
             Manifest.permission.BLUETOOTH_CONNECT,
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_ADVERTISE
-        ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (needed.isEmpty()) startHid() else requestPermissions(needed.toTypedArray(), 1)
+        )
+        if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
+        val needed = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isEmpty()) HidService.start(this) else requestPermissions(needed.toTypedArray(), 1)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        logView.text = HidController.history.joinToString("\n", postfix = "\n")
+        HidController.listener = this
+    }
+
+    override fun onStop() {
+        if (HidController.listener === this) HidController.listener = null
+        super.onStop()
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
         val denied = perms.filterIndexed { i, _ -> results.getOrNull(i) != PackageManager.PERMISSION_GRANTED }
         if (denied.isNotEmpty()) {
-            fail("Permission denied: ${denied.joinToString { it.substringAfterLast('.') }}")
-            if (Manifest.permission.BLUETOOTH_CONNECT in denied) return
-        } else {
-            log("OK  Bluetooth permissions granted")
+            HidController.log("Permission denied: ${denied.joinToString { it.substringAfterLast('.') }}", Level.WARN)
         }
-        startHid()
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            HidService.start(this)
+        } else {
+            onStatus("Bluetooth permission needed", Level.FAIL)
+        }
+    }
+
+    // ----------------------------------------------------- Listener (UI)
+
+    override fun onLog(line: String) {
+        logView.append("$line\n")
+    }
+
+    override fun onStatus(text: String, level: Level) {
+        statusView.text = text
+        statusView.setTextColor(
+            when (level) {
+                Level.OK -> Color.GREEN
+                Level.FAIL -> Color.RED
+                else -> Color.YELLOW
+            }
+        )
     }
 
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -175,239 +151,88 @@ class MainActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun log(msg: String) {
-        Log.i(tag, msg)
-        val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        runOnUiThread { logView.append("$t $msg\n") }
-    }
+    // ------------------------------------------------------------ Sensors
 
-    private fun status(msg: String, color: Int = Color.YELLOW) = runOnUiThread {
-        statusView.text = msg
-        statusView.setTextColor(color)
-    }
-
-    private fun fail(msg: String) {
-        log("FAIL $msg")
-        status(msg, Color.RED)
-    }
-
-    // ------------------------------------------------------------- Sensors
-
-    private fun checkSensors() {
-        val sm = getSystemService(SensorManager::class.java)
-        val gyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        val accel = sm?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-            ?: sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        fun info(s: Sensor?) = if (s == null) "missing" else {
-            val hz = if (s.minDelay > 0) 1_000_000 / s.minDelay else 0
-            "${s.name} (max ${hz} Hz)"
-        }
-        log("Gyro: ${info(gyro)}")
-        log("Accel: ${info(accel)}")
-    }
-
-    // ----------------------------------------------------------------- HID
-
-    private fun startHid() {
-        val bt = getSystemService(BluetoothManager::class.java)?.adapter
-        if (bt == null) { fail("No Bluetooth adapter"); return }
-        adapter = bt
-        if (!bt.isEnabled) { fail("Bluetooth is off — turn it on and reopen"); return }
-        log("OK  Bluetooth on (${bt.name})")
-
-        val requested = try {
-            bt.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE)
-        } catch (e: Exception) {
-            log("getProfileProxy threw: $e"); false
-        }
-        if (!requested) {
-            fail("HID Device profile NOT supported on this watch")
-            return
-        }
-        log("..  HID profile requested, waiting…")
-        status("Waiting for HID profile…")
-        handler.postDelayed({
-            if (hid == null) fail("HID profile never connected (likely disabled on this watch)")
-        }, 6000)
-    }
-
-    private val profileListener = object : BluetoothProfile.ServiceListener {
-        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-            if (profile != BluetoothProfile.HID_DEVICE) return
-            hid = proxy as BluetoothHidDevice
-            log("OK  HID Device profile connected")
-            registerMouse()
-        }
-
-        override fun onServiceDisconnected(profile: Int) {
-            if (profile != BluetoothProfile.HID_DEVICE) return
-            hid = null
-            registered = false
-            fail("HID profile disconnected")
-        }
-    }
-
-    private fun registerMouse() {
-        val h = hid ?: return
-        val sdp = BluetoothHidDeviceAppSdpSettings(
-            "Watch Air Mouse",
-            "Pixel Watch air mouse",
-            "pigsaypig",
-            BluetoothHidDevice.SUBCLASS1_MOUSE,
-            mouseDescriptor
-        )
-        val ok = try {
-            h.registerApp(sdp, null, null, mainExecutor, hidCallback)
-        } catch (e: Exception) {
-            log("registerApp threw: $e"); false
-        }
-        if (ok) log("..  registerApp sent, waiting…") else fail("registerApp refused")
-    }
-
-    private val hidCallback = object : BluetoothHidDevice.Callback() {
-        override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, isRegistered: Boolean) {
-            registered = isRegistered
-            if (isRegistered) {
-                log("OK  Registered as Bluetooth mouse")
-                status("Ready. Pair or connect a device", Color.GREEN)
-                pluggedDevice?.let { log("..  Host remembered: ${label(it)}") }
-            } else {
-                fail("Mouse app unregistered")
+    private fun logSensors() {
+        val sm = getSystemService(SensorManager::class.java) ?: return
+        fun info(type: Int, name: String) {
+            val s = sm.getDefaultSensor(type)
+            val desc = if (s == null) "missing" else {
+                val hz = if (s.minDelay > 0) 1_000_000 / s.minDelay else 0
+                "${s.name} (max $hz Hz)"
             }
+            HidController.log("$name: $desc")
         }
-
-        override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
-            val s = when (state) {
-                BluetoothProfile.STATE_CONNECTED -> "CONNECTED"
-                BluetoothProfile.STATE_CONNECTING -> "connecting"
-                BluetoothProfile.STATE_DISCONNECTING -> "disconnecting"
-                else -> "disconnected"
-            }
-            log("..  ${label(device)}: $s")
-            when (state) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    host = device
-                    log("OK  Host connected. Try the Nudge button")
-                    status("Connected: ${label(device)}", Color.GREEN)
-                }
-                BluetoothProfile.STATE_DISCONNECTED -> if (host == device) {
-                    host = null
-                    status("Disconnected", Color.YELLOW)
-                }
-            }
-        }
-
-        override fun onGetReport(device: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
-            log("..  Host asked for report (type $type id $id)")
-            hid?.replyReport(device, type, id, ByteArray(4))
-        }
-
-        override fun onSetProtocol(device: BluetoothDevice, protocol: Byte) {
-            log("..  Host set protocol $protocol")
-        }
+        info(Sensor.TYPE_GYROSCOPE, "Gyro")
+        info(Sensor.TYPE_GYROSCOPE_UNCALIBRATED, "Gyro raw")
+        info(Sensor.TYPE_ACCELEROMETER, "Accel raw")
+        info(Sensor.TYPE_LINEAR_ACCELERATION, "Linear accel")
+        info(Sensor.TYPE_GAME_ROTATION_VECTOR, "Game rotation")
     }
 
-    private fun label(d: BluetoothDevice): String = d.name ?: d.address
-
-    // ------------------------------------------------------------- Pairing
+    // ------------------------------------------------------------ Pairing
 
     private fun makeDiscoverable() {
         val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
             .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
         try {
             startActivity(intent)
-            log("..  Asked to be discoverable for 120 s")
+            HidController.log("Asked to be discoverable for 120 s")
         } catch (e: ActivityNotFoundException) {
-            log("WARN No discoverable dialog on this watch")
+            HidController.log("No discoverable dialog on this watch", Level.WARN)
         } catch (e: Exception) {
-            log("WARN Discoverable request failed: $e")
+            HidController.log("Discoverable request failed: $e", Level.WARN)
         }
-        handler.postDelayed({
-            val mode = try { adapter?.scanMode } catch (e: Exception) { null }
+        HidController.postDelayed(6000) {
+            val mode = try { HidController.adapter?.scanMode } catch (e: Exception) { null }
             if (mode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
-                log("OK  Watch is discoverable. Pair it from your device's Bluetooth settings")
+                HidController.log("Watch is discoverable. Pair it from the PC now", Level.OK)
             } else {
-                log("WARN Not discoverable (scan mode $mode). Try 'Paired devices' instead")
+                HidController.log("Not discoverable (scan mode $mode)", Level.WARN)
             }
-        }, 5000)
+        }
     }
 
     private fun showBonded() {
         deviceList.removeAllViews()
-        val bonded = try { adapter?.bondedDevices.orEmpty() } catch (e: Exception) { emptySet() }
+        val bonded = try { HidController.adapter?.bondedDevices.orEmpty() } catch (e: Exception) { emptySet() }
         if (bonded.isEmpty()) {
-            log("..  No paired devices")
+            HidController.log("No paired devices")
             return
         }
-        log("..  ${bonded.size} paired device(s). Tap one to connect as mouse")
+        HidController.log("${bonded.size} paired device(s). Tap one to connect")
         bonded.forEach { d ->
-            deviceList.addView(button("→ ${label(d)}") { connectTo(d) })
+            deviceList.addView(button("→ ${HidController.label(d)}") { HidController.connect(d) })
         }
     }
 
-    private fun connectTo(d: BluetoothDevice) {
-        val h = hid
-        if (h == null || !registered) { fail("Mouse not registered yet"); return }
-        val ok = try { h.connect(d) } catch (e: Exception) { log("connect threw: $e"); false }
-        log(if (ok) "..  Connecting to ${label(d)}…" else "FAIL connect() refused for ${label(d)}")
-    }
-
-    private fun disconnect() {
-        val h = hid ?: return
-        host?.let { h.disconnect(it) }
-    }
-
-    // ------------------------------------------------------------- Reports
-
-    private fun send(buttons: Int, dx: Int, dy: Int, wheel: Int): Boolean {
-        val h = hid
-        val d = host
-        if (h == null || d == null) { log("WARN Not connected to a host"); return false }
-        val report = byteArrayOf(
-            buttons.toByte(),
-            dx.coerceIn(-127, 127).toByte(),
-            dy.coerceIn(-127, 127).toByte(),
-            wheel.coerceIn(-127, 127).toByte()
-        )
-        val ok = h.sendReport(d, reportId, report)
-        if (!ok) log("FAIL sendReport returned false")
-        return ok
-    }
+    // ------------------------------------------------------------ Reports
 
     private fun nudge() {
-        if (send(0, 40, 0, 0)) log("OK  Sent move right. Did the pointer move?")
+        if (HidController.send(0, 40, 0, 0)) HidController.log("Sent move right. Did the pointer move?", Level.OK)
     }
 
     private fun drawSquare() {
-        if (host == null) { log("WARN Not connected to a host"); return }
+        if (HidController.host == null) { HidController.log("Not connected to a host", Level.WARN); return }
         val steps = listOf(10 to 0, 0 to 10, -10 to 0, 0 to -10)
         var t = 0L
         steps.forEach { (dx, dy) ->
             repeat(15) {
-                handler.postDelayed({ send(0, dx, dy, 0) }, t)
+                HidController.postDelayed(t) { HidController.send(0, dx, dy, 0) }
                 t += 15
             }
         }
-        log("..  Drawing a square")
+        HidController.log("Drawing a square")
     }
 
     private fun click() {
-        if (send(1, 0, 0, 0)) {
-            handler.postDelayed({ send(0, 0, 0, 0) }, 40)
-            log("OK  Sent left click")
+        if (HidController.send(1, 0, 0, 0)) {
+            HidController.postDelayed(40) { HidController.send(0, 0, 0, 0) }
+            HidController.log("Sent left click", Level.OK)
         }
     }
 
     private fun scroll(amount: Int) {
-        if (send(0, 0, 0, amount)) log("OK  Sent scroll")
-    }
-
-    override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        try {
-            hid?.unregisterApp()
-            adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid)
-        } catch (_: Exception) {}
-        super.onDestroy()
+        if (HidController.send(0, 0, 0, amount)) HidController.log("Sent scroll", Level.OK)
     }
 }
