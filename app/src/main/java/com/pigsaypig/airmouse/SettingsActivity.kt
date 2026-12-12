@@ -189,7 +189,7 @@ class SettingsActivity : Activity(), HidController.Listener {
             val e = eng.lastEvent
             val dir = s.pinchDir
             liveView.text = buildString {
-                append(String.format(Locale.US, "noise   %5.2f\n", eng.noiseLevel))
+                append(String.format(Locale.US, "noise %5.2f  movement %5.2f\n", eng.noiseLevel, eng.backgroundLevel))
                 append("pinches ${eng.pinchCount}  clicks L${eng.leftClicks} R${eng.rightClicks}\n")
                 append("rejected ${eng.rejectedCount}")
                 if (eng.rejections.isNotEmpty()) {
@@ -224,37 +224,46 @@ class SettingsActivity : Activity(), HidController.Listener {
     private fun calibrate() {
         if (calibrating) return
         calibrating = true
-        calibView.text = "Rest your arm and hold still…"
-        MotionController.onSensorThread { eng.resetRecentPeak() }
+        // Phase 1: measure the jolts that ordinary pointing movement makes, so the
+        // pinch threshold sits above them (resting noise is far too low).
+        calibView.text = "Move your arm around\nlike pointing…"
+        MotionController.onSensorThread { eng.collectingNoise = true }
         ui.postDelayed({
             if (!calibrating) return@postDelayed
-            val noise = eng.recentPeak
-            calibView.text = "Now pinch firmly 5 times\n(noise ${fmt(noise)})"
+            // Sample lists are only touched on the sensor thread.
             MotionController.onSensorThread {
+                val noise = MotionEngine.percentile(ArrayList(eng.noiseSamples), 0.98f)
+                eng.collectingNoise = false
                 eng.calibrationMin = maxOf(noise * 2f, 0.5f)
                 eng.calibrating = true
+                ui.post { if (calibrating) pinchPhase(noise) }
             }
-            ui.postDelayed({
-                if (!calibrating) return@postDelayed
-                MotionController.onSensorThread {
-                    val samples = ArrayList(eng.calibrationSamples)
-                    eng.calibrating = false
-                    ui.post { if (calibrating) endCalibration(noise, samples) }
-                }
-            }, 7000)
-        }, 2500)
+        }, 3500)
+    }
+
+    /** Phase 2: the user pinches 5 times while the arm is still. */
+    private fun pinchPhase(noise: Float) {
+        calibView.text = "Now hold still and\npinch firmly 5 times\n(movement ${fmt(noise)})"
+        ui.postDelayed({
+            if (!calibrating) return@postDelayed
+            MotionController.onSensorThread {
+                val samples = ArrayList(eng.calibrationSamples)
+                eng.calibrating = false
+                ui.post { if (calibrating) endCalibration(noise, samples) }
+            }
+        }, 7000)
     }
 
     private fun endCalibration(noise: Float = 0f, samples: List<MotionEngine.CalibSample>? = null) {
         calibrating = false
-        MotionController.onSensorThread { eng.calibrating = false }
+        MotionController.onSensorThread { eng.calibrating = false; eng.collectingNoise = false }
         if (samples == null) { calibView.text = ""; return }
         // The 5 strongest jolts are taken as the pinches.
         val top = samples.sortedByDescending { it.peak }.take(5)
         val peakText = top.joinToString(" ") { fmt(it.peak) }
         val thr = MotionEngine.suggestPinchThreshold(noise, top.map { it.peak })
         if (thr == null) {
-            calibView.text = "Not enough clear pinches. Try again"
+            calibView.text = "Pinches didn't stand out\nfrom arm movement. Try again,\npinching firmly"
             HidController.log("Calibration failed: noise ${fmt(noise)}, peaks [$peakText]", Level.WARN)
             return
         }

@@ -34,7 +34,7 @@ class MotionSettings(
 
     var scrollEnabled: Boolean = true,
     /** Watch face tilted toward the ceiling by this much (degrees) scrolls down. */
-    var scrollCeilingDeg: Float = 35f,
+    var scrollCeilingDeg: Float = 80f,
     /** Watch face tilted toward the floor by this much (degrees) scrolls up. */
     var scrollFloorDeg: Float = 35f,
     /** Scroll speed at the start angle (wheel notches per second). Rises with angle. */
@@ -86,8 +86,13 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         /** The jolt must have died down to below half the threshold by this time. */
         const val PINCH_SETTLE_MS = 40.0
         const val PINCH_REFRACTORY_MS = 150.0
-        /** Activity in this window before a candidate means it isn't an isolated tap. */
-        const val PINCH_QUIET_BEFORE_MS = 100.0
+        /**
+         * A pinch must stand out from the arm's own recent movement: its jolt has
+         * to be this many times the background level just before it.
+         */
+        const val SPIKE_RATIO = 4f
+        /** Background level smoothing per 200 Hz sample (≈170 ms time constant). */
+        const val BG_ALPHA = 0.03f
         /** Pre-jolt wrist motion is averaged over this window. */
         const val GYRO_BASE_MS = 50.0
         const val FREEZE_AFTER_PINCH_MS = 150.0
@@ -147,6 +152,13 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
             return mean to (cosines.min() - 0.15f).coerceIn(0.5f, 0.9f)
         }
 
+        /** p-th percentile (0..1) of [values], 0 if empty. */
+        fun percentile(values: List<Float>, p: Float): Float {
+            if (values.isEmpty()) return 0f
+            val sorted = values.sorted()
+            return sorted[((sorted.size - 1) * p).toInt().coerceIn(0, sorted.size - 1)]
+        }
+
         fun dot(a: FloatArray, b: FloatArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
         fun normalized(v: FloatArray): FloatArray? {
@@ -181,6 +193,8 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     @Volatile var lastEvent: PinchEvent? = null; private set
     /** Decaying peak of accel change while not pinching (m/s²). */
     @Volatile var noiseLevel = 0f; private set
+    /** Recent accel-change level from arm movement (m/s²), what a pinch must stand out from. */
+    @Volatile var backgroundLevel = 0f; private set
     /** Max accel change since [resetRecentPeak]. */
     @Volatile var recentPeak = 0f; private set
     /** Watch face elevation (degrees, + = toward ceiling), NaN if unknown. */
@@ -200,6 +214,14 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         }
     var calibrationMin = 1f
     val calibrationSamples = ArrayList<CalibSample>()
+
+    /** While true, every accel-change value is recorded (to measure arm-motion noise). */
+    var collectingNoise = false
+        set(value) {
+            field = value
+            if (value) noiseSamples.clear()
+        }
+    val noiseSamples = ArrayList<Float>()
 
     // ------------------------------------------------------ screen touch
 
@@ -223,10 +245,7 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     private var hasPrevAccel = false
     private var lastGyroMag = 0f
 
-    // Recent histories (~200 Hz; 64 samples ≈ 320 ms).
-    private val histT = DoubleArray(64)
-    private val histD = FloatArray(64)
-    private var histPos = 0
+    // Recent wrist-rotation history (~200 Hz; 64 samples ≈ 320 ms).
     private val gyroT = DoubleArray(64)
     private val gyroM = FloatArray(64)
     private var gyroPos = 0
@@ -238,8 +257,9 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     private val eventPeakVec = FloatArray(3)
     private var eventGyroPeak = 0f
     private var eventGyroBase = 0f
-    private var eventPreMax = 0f
+    private var eventBg = 0f
     private var eventLastBig = 0.0
+    private var bg = 0f
     private var refractoryUntil = -1.0
 
     // Click decision: a single pinch waits for a possible second one.
@@ -320,12 +340,13 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
                 eventPeak = d
                 eventPeakVec[0] = vx; eventPeakVec[1] = vy; eventPeakVec[2] = vz
             }
-            if (d > thr * 0.5f) eventLastBig = tMs
+            if (d > max(thr * 0.5f, eventBg * 2f)) eventLastBig = tMs
             if (lastGyroMag > eventGyroPeak) eventGyroPeak = lastGyroMag
             if (tMs - eventStart >= PINCH_EVENT_MS) finishEvent()
-        } else if (d < settings.pinchThreshold) {
-            noiseLevel = max(d, noiseLevel * NOISE_DECAY)
+        } else {
+            if (d < settings.pinchThreshold) noiseLevel = max(d, noiseLevel * NOISE_DECAY)
         }
+        if (collectingNoise) noiseSamples.add(d)
 
         if (touchSuppressed(tMs)) {
             pendingLeft = false
@@ -333,12 +354,20 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         } else if (!inEvent && tMs >= refractoryUntil && d > thr &&
             (calibrating || (settings.pinchEnabled && !scrolling))
         ) {
-            startEvent(tMs, d, vx, vy, vz)
+            if (calibrating || d > SPIKE_RATIO * bg) {
+                startEvent(tMs, d, vx, vy, vz)
+            } else {
+                // Strong enough, but no stronger than the arm's own movement right now.
+                reject("in movement", PinchEvent(d, 0f, -1f, "in movement"))
+                refractoryUntil = tMs + PINCH_REFRACTORY_MS
+            }
         }
 
-        histT[histPos] = tMs
-        histD[histPos] = d
-        histPos = (histPos + 1) % histT.size
+        // Background level of arm movement, frozen while a candidate is judged.
+        if (!inEvent) {
+            bg += BG_ALPHA * (d - bg)
+            backgroundLevel = bg
+        }
 
         tick(tMs)
     }
@@ -350,11 +379,7 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         eventPeakVec[0] = vx; eventPeakVec[1] = vy; eventPeakVec[2] = vz
         eventGyroPeak = lastGyroMag
         eventLastBig = t
-        var pre = 0f
-        for (i in histT.indices) {
-            if (histT[i] < t && histT[i] >= t - PINCH_QUIET_BEFORE_MS && histD[i] > pre) pre = histD[i]
-        }
-        eventPreMax = pre
+        eventBg = bg
         // Wrist motion just before the jolt: the pinch is judged on what it adds.
         var sum = 0f
         var n = 0
@@ -380,9 +405,7 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
 
         val ref = settings.pinchDir
         val match = if (ref != null) abs(dot(dir, ref)) else -1f
-        val thr = settings.pinchThreshold
         val verdict = when {
-            eventPreMax > thr * 0.5f -> "busy before"
             eventLastBig - eventStart > PINCH_SETTLE_MS -> "too long"
             gyroDelta > settings.pinchMaxGyro -> "wrist moved"
             ref != null && match < settings.pinchMinCos -> "wrong direction"
@@ -390,8 +413,7 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         }
         lastEvent = PinchEvent(eventPeak, gyroDelta, match, verdict)
         if (verdict != "pinch") {
-            rejectedCount++
-            rejections.merge(verdict, 1, Int::plus)
+            reject(verdict, null)
             return
         }
         pinchCount++
@@ -402,6 +424,12 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
             pendingLeft = true
             leftDeadline = eventStart + settings.doubleWindowMs
         }
+    }
+
+    private fun reject(reason: String, event: PinchEvent?) {
+        rejectedCount++
+        rejections.merge(reason, 1, Int::plus)
+        if (event != null) lastEvent = event
     }
 
     private fun emitClick(button: Int) {

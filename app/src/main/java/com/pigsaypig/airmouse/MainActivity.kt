@@ -42,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var modeView: TextView
     private lateinit var hintView: TextView
     private lateinit var pad: FrameLayout
+    private lateinit var modeButton: Button
     private var crownAcc = 0f
 
     // Trackpad finger tracking.
@@ -79,25 +80,49 @@ class MainActivity : Activity() {
         val settings = Button(this).apply {
             text = "Settings"
             isAllCaps = false
+            textSize = 12f
             setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+        modeButton = Button(this).apply {
+            isAllCaps = false
+            textSize = 12f
+            setOnClickListener {
+                MotionController.trackpadMode = !MotionController.trackpadMode
+                MotionController.save()
+                performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                refresh()
+            }
         }
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(side, side, side, side)
+            // Keep the text clear of the bottom button row.
+            setPadding(side, side, side, (dm.heightPixels * 0.24f).toInt())
             addView(connView)
             addView(modeView)
             addView(hintView)
-            addView(settings, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = 16 })
+        }
+
+        // Bottom row: mode switch bottom-left, Settings bottom-right. The screen is
+        // round, so the pair sits near the bottom edge pulled in from the sides.
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(modeButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = 6 })
+            addView(settings, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = 6 })
         }
 
         pad = FrameLayout(this).apply {
             addView(column, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             ))
+            addView(bottomRow, FrameLayout.LayoutParams(
+                (dm.widthPixels * 0.62f).toInt(), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = (dm.heightPixels * 0.07f).toInt() })
             isFocusable = true
             isFocusableInTouchMode = true
         }
@@ -233,6 +258,7 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        modeButton.text = if (MotionController.trackpadMode) "Air" else "Trackpad"
         val host = HidController.hostName
         when {
             host != null -> {

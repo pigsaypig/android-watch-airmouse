@@ -236,7 +236,7 @@ object MotionController : SensorEventListener {
         ) else null
         settings.doubleWindowMs = p.getInt("doubleWindowMs_v3", settings.doubleWindowMs)
         settings.scrollEnabled = p.getBoolean("scrollEnabled", settings.scrollEnabled)
-        settings.scrollCeilingDeg = p.getFloat("scrollCeilingDeg_v3", settings.scrollCeilingDeg)
+        settings.scrollCeilingDeg = p.getFloat("scrollCeilingDeg_v4", settings.scrollCeilingDeg)
         settings.scrollFloorDeg = p.getFloat("scrollFloorDeg_v3", settings.scrollFloorDeg)
         settings.scrollRate = p.getFloat("scrollRate_v2", settings.scrollRate)
         trackpadMode = p.getBoolean("trackpadMode", false)
@@ -263,7 +263,7 @@ object MotionController : SensorEventListener {
             .putFloat("pinchDirZ_v2", dir?.get(2) ?: 1f)
             .putInt("doubleWindowMs_v3", settings.doubleWindowMs)
             .putBoolean("scrollEnabled", settings.scrollEnabled)
-            .putFloat("scrollCeilingDeg_v3", settings.scrollCeilingDeg)
+            .putFloat("scrollCeilingDeg_v4", settings.scrollCeilingDeg)
             .putFloat("scrollFloorDeg_v3", settings.scrollFloorDeg)
             .putFloat("scrollRate_v2", settings.scrollRate)
             .putBoolean("trackpadMode", trackpadMode)
@@ -271,7 +271,7 @@ object MotionController : SensorEventListener {
             .putBoolean("hapticClicks", hapticClicks)
             .remove("turnThreshold").remove("doubleWindowMs").remove("scrollStep")
             .remove("pinchMaxGyro_v2").remove("burstWindowMs_v2").remove("scrollAngleDeg_v2")
-            .remove("invertScroll")
+            .remove("invertScroll").remove("scrollCeilingDeg_v3")
             .apply()
     }
 }

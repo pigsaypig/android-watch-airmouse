@@ -71,7 +71,8 @@ class MotionEngineTest {
     @Before
     fun setUp() {
         rec = Recorder()
-        eng = MotionEngine(MotionSettings(), rec)
+        // Ceiling angle lowered from the 80° default so the tests can use moderate tilts.
+        eng = MotionEngine(MotionSettings(scrollCeilingDeg = 35f), rec)
         setElevation(0.0)
         eng.pointing = true
         still(600)
@@ -184,12 +185,44 @@ class MotionEngineTest {
     }
 
     @Test
-    fun joltAfterOtherActivityIsRejected() {
-        repeat(10) { i -> step(jolt = floatArrayOf(0f, 0f, if (i % 2 == 0) 3f else 0f)) }
-        pinch()
+    fun pinchDuringOrdinaryArmMovementIsAccepted() {
+        // This is what "busy before" used to wrongly reject: arm motion jitter
+        // right up to the pinch.
+        repeat(60) { i -> step(wy = 1f, jolt = floatArrayOf(0f, if (i % 2 == 0) 1f else 0f, 0f)) }
+        step(wy = 1f, jolt = floatArrayOf(0f, 0f, 8f))
+        repeat(20) { i -> step(wy = 1f, jolt = floatArrayOf(0f, if (i % 2 == 0) 1f else 0f, 0f)) }
+        still(600)
+        assertEquals(1, eng.pinchCount)
+        assertEquals(listOf(MotionEngine.LEFT), rec.clicks)
+    }
+
+    @Test
+    fun joltLostInHeavyShakingIsRejected() {
+        repeat(60) { i -> step(jolt = floatArrayOf(0f, if (i % 2 == 0) 3.5f else 0f, 0f)) }
+        step(jolt = floatArrayOf(0f, 0f, 8f))
         still(600)
         assertEquals(0, eng.pinchCount)
-        assertEquals("busy before", eng.lastEvent?.verdict)
+        assertEquals(1, eng.rejections["in movement"])
+    }
+
+    @Test
+    fun manyPinchesDuringPointingAllClick() {
+        // The v0.5 bug: after a few clicks, clicks stopped. Pinch repeatedly
+        // while sweeping the pointer around.
+        repeat(8) { k ->
+            repeat(80) { i -> step(wy = if (k % 2 == 0) 1.5f else -1.5f,
+                jolt = floatArrayOf(0f, if (i % 2 == 0) 0.8f else 0f, 0f)) }
+            step(jolt = floatArrayOf(0f, 0f, 8f))
+            still(600)
+        }
+        assertEquals(List(8) { MotionEngine.LEFT }, rec.clicks)
+    }
+
+    @Test
+    fun percentileOfNoise() {
+        val v = (1..100).map { it.toFloat() }
+        assertEquals(95f, MotionEngine.percentile(v, 0.95f), 1f)
+        assertEquals(0f, MotionEngine.percentile(emptyList(), 0.95f))
     }
 
     @Test
@@ -346,6 +379,18 @@ class MotionEngineTest {
     }
 
     // --------------------------------------------------------- calibration
+
+    @Test
+    fun defaultCeilingIs80AndFloorIs35() {
+        val d = MotionSettings()
+        assertEquals(80f, d.scrollCeilingDeg)
+        assertEquals(35f, d.scrollFloorDeg)
+        eng.settings.scrollCeilingDeg = 80f
+        tiltTo(60.0); still(1000)           // a natural "face up-ish" pose: no scroll
+        assertTrue(rec.scrolls.isEmpty())
+        tiltTo(85.0); still(1000)
+        assertTrue(rec.scrolls.isNotEmpty())
+    }
 
     @Test
     fun suggestThreshold() {
