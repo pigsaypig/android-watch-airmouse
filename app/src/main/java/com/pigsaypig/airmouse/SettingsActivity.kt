@@ -93,6 +93,11 @@ class SettingsActivity : Activity(), HidController.Listener {
             0.25f, 0.5f, 8f) { String.format(Locale.US, "%.2f", it) })
         root.addView(stepper("Double-pinch ms", { s.doubleWindowMs.toFloat() }, { s.doubleWindowMs = it.toInt() },
             25f, 150f, 700f) { it.toInt().toString() })
+        root.addView(section("Strict pinch checks\n(all off = simple, like v0.3)"))
+        root.addView(toggle("Stand out from movement", { s.strictSpike }) { s.strictSpike = it })
+        root.addView(toggle("Short tap only", { s.strictShort }) { s.strictShort = it })
+        root.addView(toggle("Wrist still", { s.strictWrist }) { s.strictWrist = it })
+        root.addView(toggle("Same direction", { s.strictDirection }) { s.strictDirection = it })
         root.addView(button("Clear direction check") {
             s.pinchDir = null
             MotionController.save()
@@ -204,7 +209,11 @@ class SettingsActivity : Activity(), HidController.Listener {
                     else append("match  (no direction set)\n")
                     append("→ ${e.verdict}\n")
                 }
-                append(if (dir != null) "direction check ON\n" else "direction check OFF\n")
+                val strict = listOfNotNull(
+                    "movement".takeIf { s.strictSpike }, "short".takeIf { s.strictShort },
+                    "wrist".takeIf { s.strictWrist }, "direction".takeIf { s.strictDirection && dir != null },
+                )
+                append(if (strict.isEmpty()) "strict checks: none\n" else "strict: ${strict.joinToString()}\n")
                 val el = eng.faceElevationDeg
                 append(if (el.isNaN()) "face  --\n" else String.format(Locale.US,
                     "face %+4.0f° (up %.0f° / down %.0f°)\n", el, s.scrollCeilingDeg, s.scrollFloorDeg))

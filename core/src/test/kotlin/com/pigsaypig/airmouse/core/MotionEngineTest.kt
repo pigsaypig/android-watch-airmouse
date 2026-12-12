@@ -175,6 +175,7 @@ class MotionEngineTest {
 
     @Test
     fun joltWithSuddenWristRotationIsRejected() {
+        eng.settings.strictWrist = true
         still(100)
         step(wx = 6f, jolt = floatArrayOf(0f, 0f, 8f))
         repeat(4) { step(wx = 6f) }
@@ -186,6 +187,7 @@ class MotionEngineTest {
 
     @Test
     fun pinchDuringOrdinaryArmMovementIsAccepted() {
+        eng.settings.strictSpike = true
         // This is what "busy before" used to wrongly reject: arm motion jitter
         // right up to the pinch.
         repeat(60) { i -> step(wy = 1f, jolt = floatArrayOf(0f, if (i % 2 == 0) 1f else 0f, 0f)) }
@@ -198,6 +200,7 @@ class MotionEngineTest {
 
     @Test
     fun joltLostInHeavyShakingIsRejected() {
+        eng.settings.strictSpike = true
         repeat(60) { i -> step(jolt = floatArrayOf(0f, if (i % 2 == 0) 3.5f else 0f, 0f)) }
         step(jolt = floatArrayOf(0f, 0f, 8f))
         still(600)
@@ -207,6 +210,7 @@ class MotionEngineTest {
 
     @Test
     fun manyPinchesDuringPointingAllClick() {
+        eng.settings.strictSpike = true
         // The v0.5 bug: after a few clicks, clicks stopped. Pinch repeatedly
         // while sweeping the pointer around.
         repeat(8) { k ->
@@ -227,6 +231,7 @@ class MotionEngineTest {
 
     @Test
     fun longShakeIsRejected() {
+        eng.settings.strictShort = true
         repeat(14) { i -> step(jolt = floatArrayOf(0f, 0f, if (i % 2 == 0) 8f else 0f)) }
         still(600)
         assertEquals(0, eng.pinchCount)
@@ -235,6 +240,7 @@ class MotionEngineTest {
 
     @Test
     fun joltInWrongDirectionIsRejected() {
+        eng.settings.strictDirection = true
         eng.settings.pinchDir = floatArrayOf(0f, 0f, 1f)
         pinch(floatArrayOf(8f, 0f, 0f))
         still(600)
@@ -381,15 +387,45 @@ class MotionEngineTest {
     // --------------------------------------------------------- calibration
 
     @Test
-    fun defaultCeilingIs80AndFloorIs35() {
+    fun defaultCeilingIs70AndFloorIs35() {
         val d = MotionSettings()
-        assertEquals(80f, d.scrollCeilingDeg)
+        assertEquals(70f, d.scrollCeilingDeg)
         assertEquals(35f, d.scrollFloorDeg)
-        eng.settings.scrollCeilingDeg = 80f
-        tiltTo(60.0); still(1000)           // a natural "face up-ish" pose: no scroll
+        eng.settings.scrollCeilingDeg = 70f
+        tiltTo(60.0); still(1000)
         assertTrue(rec.scrolls.isEmpty())
-        tiltTo(85.0); still(1000)
+        tiltTo(78.0); still(1000)
         assertTrue(rec.scrolls.isNotEmpty())
+    }
+
+    // ------------------------------------------ simple (default) detector
+
+    @Test
+    fun strictFiltersAreOffByDefault() {
+        val d = MotionSettings()
+        assertTrue(!d.strictSpike && !d.strictShort && !d.strictWrist && !d.strictDirection)
+    }
+
+    @Test
+    fun defaultDetectorAcceptsWhatStrictFiltersWouldReject() {
+        // Each of these was rejected by a v0.4 filter; the simple detector clicks.
+        eng.settings.pinchDir = floatArrayOf(0f, 0f, 1f)
+        pinch(floatArrayOf(8f, 0f, 0f)); still(600)                  // "wrong direction"
+        repeat(3) { step(jolt = floatArrayOf(0f, 0f, 8f)); step() }  // bouncy ≈ "too long"
+        still(600)
+        repeat(60) { i -> step(wy = 1f, jolt = floatArrayOf(0f, if (i % 2 == 0) 3.5f else 0f, 0f)) }
+        step(wy = 1f, jolt = floatArrayOf(0f, 0f, 8f)); still(600) // "in movement"
+        assertEquals(3, rec.clicks.size)
+    }
+
+    @Test
+    fun simpleDetectorIgnoresJoltsWhileArmSwingsFast() {
+        repeat(20) { step(wy = 5f) }
+        step(wy = 5f, jolt = floatArrayOf(0f, 0f, 8f))
+        repeat(20) { step(wy = 5f) }
+        still(600)
+        assertEquals(0, eng.pinchCount)
+        assertEquals(1, eng.rejections["arm swinging"])
     }
 
     @Test

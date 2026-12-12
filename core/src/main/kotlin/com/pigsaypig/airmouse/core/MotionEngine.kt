@@ -29,12 +29,22 @@ class MotionSettings(
     var pinchDir: FloatArray? = null,
     /** Minimum |cos| between a jolt and [pinchDir]. */
     var pinchMinCos: Float = 0.6f,
+    // Optional strict pinch filters. All off = the simple v0.3 detector
+    // (jolt above threshold while the arm isn't swinging fast), which worked best.
+    /** Jolt must be [MotionEngine.SPIKE_RATIO]x the recent arm-movement level. */
+    var strictSpike: Boolean = false,
+    /** Jolt must die down within [MotionEngine.PINCH_SETTLE_MS]. */
+    var strictShort: Boolean = false,
+    /** Pinch may add at most [pinchMaxGyro] of wrist rotation. */
+    var strictWrist: Boolean = false,
+    /** Jolt must match the calibrated direction ([pinchDir]). */
+    var strictDirection: Boolean = false,
     /** Max gap between two pinches for a right-click (ms). */
     var doubleWindowMs: Int = 350,
 
     var scrollEnabled: Boolean = true,
     /** Watch face tilted toward the ceiling by this much (degrees) scrolls down. */
-    var scrollCeilingDeg: Float = 80f,
+    var scrollCeilingDeg: Float = 70f,
     /** Watch face tilted toward the floor by this much (degrees) scrolls up. */
     var scrollFloorDeg: Float = 35f,
     /** Scroll speed at the start angle (wheel notches per second). Rises with angle. */
@@ -95,6 +105,8 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         const val BG_ALPHA = 0.03f
         /** Pre-jolt wrist motion is averaged over this window. */
         const val GYRO_BASE_MS = 50.0
+        /** Simple detector: no pinch while the arm swings faster than this (rad/s), as in v0.3. */
+        const val SIMPLE_MAX_GYRO = 4f
         const val FREEZE_AFTER_PINCH_MS = 150.0
 
         const val SCROLL_DWELL_MS = 180.0
@@ -354,12 +366,18 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         } else if (!inEvent && tMs >= refractoryUntil && d > thr &&
             (calibrating || (settings.pinchEnabled && !scrolling))
         ) {
-            if (calibrating || d > SPIKE_RATIO * bg) {
-                startEvent(tMs, d, vx, vy, vz)
-            } else {
-                // Strong enough, but no stronger than the arm's own movement right now.
-                reject("in movement", PinchEvent(d, 0f, -1f, "in movement"))
-                refractoryUntil = tMs + PINCH_REFRACTORY_MS
+            when {
+                calibrating -> startEvent(tMs, d, vx, vy, vz)
+                settings.strictSpike && d <= SPIKE_RATIO * bg -> {
+                    // Strong enough, but no stronger than the arm's own movement right now.
+                    reject("in movement", PinchEvent(d, 0f, -1f, "in movement"))
+                    refractoryUntil = tMs + PINCH_REFRACTORY_MS
+                }
+                !settings.strictWrist && lastGyroMag > SIMPLE_MAX_GYRO -> {
+                    reject("arm swinging", PinchEvent(d, lastGyroMag, -1f, "arm swinging"))
+                    refractoryUntil = tMs + PINCH_REFRACTORY_MS
+                }
+                else -> startEvent(tMs, d, vx, vy, vz)
             }
         }
 
@@ -406,9 +424,9 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         val ref = settings.pinchDir
         val match = if (ref != null) abs(dot(dir, ref)) else -1f
         val verdict = when {
-            eventLastBig - eventStart > PINCH_SETTLE_MS -> "too long"
-            gyroDelta > settings.pinchMaxGyro -> "wrist moved"
-            ref != null && match < settings.pinchMinCos -> "wrong direction"
+            settings.strictShort && eventLastBig - eventStart > PINCH_SETTLE_MS -> "too long"
+            settings.strictWrist && gyroDelta > settings.pinchMaxGyro -> "wrist moved"
+            settings.strictDirection && ref != null && match < settings.pinchMinCos -> "wrong direction"
             else -> "pinch"
         }
         lastEvent = PinchEvent(eventPeak, gyroDelta, match, verdict)
