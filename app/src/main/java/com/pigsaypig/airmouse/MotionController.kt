@@ -8,12 +8,18 @@ import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.MotionEvent
 import com.pigsaypig.airmouse.core.MotionEngine
 import com.pigsaypig.airmouse.core.MotionSettings
 
 /**
  * Runs the sensors and the [MotionEngine] on a background thread and sends
  * the resulting actions through [HidController]. Owned by [HidService].
+ * Also carries the trackpad-mode actions and app-level settings.
  */
 object MotionController : SensorEventListener {
 
@@ -22,14 +28,26 @@ object MotionController : SensorEventListener {
 
     val settings = MotionSettings()
 
+    /** Trackpad mode: the screen is a touchpad, wrist motion is ignored. */
+    var trackpadMode = false
+        set(value) {
+            field = value
+            if (value && pointing) pointing = false
+        }
+    /** Pointer counts per screen pixel dragged in trackpad mode. */
+    var trackpadSpeed = 2.5f
+    /** Buzz the watch when a click is sent. */
+    var hapticClicks = true
+
     private var appContext: Context? = null
     private var sensorManager: SensorManager? = null
+    private var vibrator: Vibrator? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var sensorsOn = false
 
-    /** Moves the pointer / sends gestures to the host. */
+    /** Moves the pointer / sends gestures to the host (air mode). */
     var pointing = false
         set(value) {
             field = value
@@ -43,28 +61,16 @@ object MotionController : SensorEventListener {
         set(value) { field = value; updateSensors() }
 
     private val sink = object : MotionEngine.Sink {
-        override fun move(dx: Int, dy: Int) {
-            var x = dx
-            var y = dy
-            while (x != 0 || y != 0) {
-                val cx = x.coerceIn(-127, 127)
-                val cy = y.coerceIn(-127, 127)
-                HidController.send(0, cx, cy, 0, quiet = true)
-                x -= cx; y -= cy
-            }
-        }
+        override fun move(dx: Int, dy: Int) = sendMove(dx, dy)
 
         override fun click(button: Int) {
             HidController.send(button, 0, 0, 0, quiet = true)
             handler?.postDelayed({ HidController.send(0, 0, 0, 0, quiet = true) }, 30)
+            buzz(button)
         }
 
         override fun scroll(steps: Int) {
             HidController.send(0, 0, 0, steps, quiet = true)
-        }
-
-        override fun center() {
-            HidController.sendAbsolute(0.5f, 0.5f)
         }
     }
 
@@ -74,6 +80,7 @@ object MotionController : SensorEventListener {
         if (appContext != null) return
         appContext = ctx.applicationContext
         sensorManager = ctx.getSystemService(SensorManager::class.java)
+        vibrator = ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator
         load()
     }
 
@@ -91,23 +98,69 @@ object MotionController : SensorEventListener {
 
     // ----------------------------------------------------- UI-side actions
 
+    private fun sendMove(dx: Int, dy: Int) {
+        var x = dx
+        var y = dy
+        while (x != 0 || y != 0) {
+            val cx = x.coerceIn(-127, 127)
+            val cy = y.coerceIn(-127, 127)
+            HidController.send(0, cx, cy, 0, quiet = true)
+            x -= cx; y -= cy
+        }
+    }
+
     fun clickFromScreen(button: Int) {
         HidController.send(button, 0, 0, 0)
         HidController.postDelayed(30) { HidController.send(0, 0, 0, 0, quiet = true) }
-    }
-
-    /** Tells the engine a finger is on the screen (screen taps jolt the watch like a pinch). */
-    fun onScreenTouch(ev: android.view.MotionEvent) {
-        val now = android.os.SystemClock.elapsedRealtimeNanos() / 1_000_000.0
-        when (ev.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN -> engine.setTouch(true, now)
-            android.view.MotionEvent.ACTION_UP,
-            android.view.MotionEvent.ACTION_CANCEL -> engine.setTouch(false, now)
-        }
+        buzz(button)
     }
 
     fun scrollFromCrown(steps: Int) {
         HidController.send(0, 0, 0, steps, quiet = true)
+    }
+
+    private var padFracX = 0f
+    private var padFracY = 0f
+
+    /** Trackpad finger movement in screen pixels. */
+    fun trackpadMove(dxPx: Float, dyPx: Float) {
+        padFracX += dxPx * trackpadSpeed
+        padFracY += dyPx * trackpadSpeed
+        val ix = padFracX.toInt()
+        val iy = padFracY.toInt()
+        padFracX -= ix; padFracY -= iy
+        if (ix != 0 || iy != 0) sendMove(ix, iy)
+    }
+
+    fun trackpadReset() { padFracX = 0f; padFracY = 0f }
+
+    private fun buzz(button: Int) {
+        if (!hapticClicks) return
+        val v = vibrator ?: return
+        val effect = when (button) {
+            MotionEngine.LEFT -> VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE)
+            MotionEngine.RIGHT -> VibrationEffect.createWaveform(longArrayOf(0, 25, 70, 25), -1)
+            else -> VibrationEffect.createWaveform(longArrayOf(0, 15, 50, 15, 50, 15), -1)
+        }
+        try { v.vibrate(effect) } catch (_: Exception) {}
+    }
+
+    /** Tells the engine a finger is on the screen (screen taps jolt the watch like a pinch). */
+    fun onScreenTouch(ev: MotionEvent) {
+        val now = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> engine.setTouch(true, now)
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> engine.setTouch(false, now)
+        }
+    }
+
+    /**
+     * The screen went away (activity paused, screen off): any finger that was on
+     * it is gone too. Without this a missed ACTION_UP would block pinches forever.
+     */
+    fun clearTouch() {
+        engine.setTouch(false, SystemClock.elapsedRealtimeNanos() / 1_000_000.0)
     }
 
     // ------------------------------------------------------------- sensors
@@ -165,24 +218,30 @@ object MotionController : SensorEventListener {
 
     // ------------------------------------------------------------ settings
 
-    // Keys carry a "v2" suffix where meaning or units changed, so old saved
-    // values (e.g. the flick threshold in rad/s) are never misread.
+    // Keys carry a version suffix where meaning or units changed, so old saved
+    // values are never misread with new units.
     fun load() {
         val p = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE) ?: return
         settings.speed = p.getFloat("speed", settings.speed)
         settings.invertX = p.getBoolean("invertX", settings.invertX)
         settings.invertY = p.getBoolean("invertY", settings.invertY)
-        settings.invertScroll = p.getBoolean("invertScroll", settings.invertScroll)
+        settings.invertScroll = p.getBoolean("invertScroll_v3", settings.invertScroll)
+        settings.rightHand = p.getBoolean("rightHand", settings.rightHand)
         settings.pinchEnabled = p.getBoolean("pinchEnabled", settings.pinchEnabled)
         settings.pinchThreshold = p.getFloat("pinchThreshold", settings.pinchThreshold)
-        settings.pinchMaxGyro = p.getFloat("pinchMaxGyro_v2", settings.pinchMaxGyro)
+        settings.pinchMaxGyro = p.getFloat("pinchMaxGyro_v3", settings.pinchMaxGyro)
         settings.pinchMinCos = p.getFloat("pinchMinCos_v2", settings.pinchMinCos)
         settings.pinchDir = if (p.getBoolean("pinchDirSet_v2", false)) floatArrayOf(
             p.getFloat("pinchDirX_v2", 0f), p.getFloat("pinchDirY_v2", 0f), p.getFloat("pinchDirZ_v2", 1f)
         ) else null
-        settings.burstWindowMs = p.getInt("burstWindowMs_v2", settings.burstWindowMs)
-        settings.scrollAngleDeg = p.getFloat("scrollAngleDeg_v2", settings.scrollAngleDeg)
+        settings.doubleWindowMs = p.getInt("doubleWindowMs_v3", settings.doubleWindowMs)
+        settings.scrollEnabled = p.getBoolean("scrollEnabled", settings.scrollEnabled)
+        settings.scrollCeilingDeg = p.getFloat("scrollCeilingDeg_v3", settings.scrollCeilingDeg)
+        settings.scrollFloorDeg = p.getFloat("scrollFloorDeg_v3", settings.scrollFloorDeg)
         settings.scrollRate = p.getFloat("scrollRate_v2", settings.scrollRate)
+        trackpadMode = p.getBoolean("trackpadMode", false)
+        trackpadSpeed = p.getFloat("trackpadSpeed", trackpadSpeed)
+        hapticClicks = p.getBoolean("hapticClicks", hapticClicks)
     }
 
     fun save() {
@@ -192,19 +251,27 @@ object MotionController : SensorEventListener {
             .putFloat("speed", settings.speed)
             .putBoolean("invertX", settings.invertX)
             .putBoolean("invertY", settings.invertY)
-            .putBoolean("invertScroll", settings.invertScroll)
+            .putBoolean("invertScroll_v3", settings.invertScroll)
+            .putBoolean("rightHand", settings.rightHand)
             .putBoolean("pinchEnabled", settings.pinchEnabled)
             .putFloat("pinchThreshold", settings.pinchThreshold)
-            .putFloat("pinchMaxGyro_v2", settings.pinchMaxGyro)
+            .putFloat("pinchMaxGyro_v3", settings.pinchMaxGyro)
             .putFloat("pinchMinCos_v2", settings.pinchMinCos)
             .putBoolean("pinchDirSet_v2", dir != null)
             .putFloat("pinchDirX_v2", dir?.get(0) ?: 0f)
             .putFloat("pinchDirY_v2", dir?.get(1) ?: 0f)
             .putFloat("pinchDirZ_v2", dir?.get(2) ?: 1f)
-            .putInt("burstWindowMs_v2", settings.burstWindowMs)
-            .putFloat("scrollAngleDeg_v2", settings.scrollAngleDeg)
+            .putInt("doubleWindowMs_v3", settings.doubleWindowMs)
+            .putBoolean("scrollEnabled", settings.scrollEnabled)
+            .putFloat("scrollCeilingDeg_v3", settings.scrollCeilingDeg)
+            .putFloat("scrollFloorDeg_v3", settings.scrollFloorDeg)
             .putFloat("scrollRate_v2", settings.scrollRate)
+            .putBoolean("trackpadMode", trackpadMode)
+            .putFloat("trackpadSpeed", trackpadSpeed)
+            .putBoolean("hapticClicks", hapticClicks)
             .remove("turnThreshold").remove("doubleWindowMs").remove("scrollStep")
+            .remove("pinchMaxGyro_v2").remove("burstWindowMs_v2").remove("scrollAngleDeg_v2")
+            .remove("invertScroll")
             .apply()
     }
 }

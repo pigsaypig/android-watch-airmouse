@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Main screen: swipe-to-dismiss off so trackpad drags aren't taken as "back". -->
+    <style name="Theme.AirMouse.Pad" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:windowSwipeToDismiss">false</item>
+    </style>
+</resources>

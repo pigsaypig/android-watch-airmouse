@@ -4,8 +4,9 @@ package com.pigsaypig.airmouse.core
  * HID report descriptor and report builders.
  *
  * Report 1: relative mouse (3 buttons, X, Y, wheel), unchanged since v0.1.
- * Report 2: absolute pointer (16-bit X/Y, 0..32767), used to jump to a
- *           position such as the screen centre.
+ * Report 2: absolute pointer (16-bit X/Y, 0..32767). Currently unused (the
+ *           centre gesture was dropped); kept so hosts paired with v0.4
+ *           don't have to re-pair.
  *
  * Hosts cache the descriptor at pairing: changing it requires re-pairing.
  */

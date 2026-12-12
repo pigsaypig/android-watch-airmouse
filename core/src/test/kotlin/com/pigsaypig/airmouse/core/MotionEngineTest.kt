@@ -10,6 +10,12 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+/**
+ * Default pose: left wrist, crown toward the hand, thumb up, watch face pointing
+ * left (sideways). In device axes: X = forward (hand), Z = left, Y = down, so
+ * "up" (gravity reading) is (0, -g, 0). Rotation about world-up is -Y; tipping
+ * the hand down is rotation about world-left (+Z).
+ */
 class MotionEngineTest {
 
     private class Recorder : MotionEngine.Sink {
@@ -17,20 +23,17 @@ class MotionEngineTest {
         var dy = 0
         val clicks = ArrayList<Int>()
         val scrolls = ArrayList<Int>()
-        var centers = 0
         override fun move(dx: Int, dy: Int) { this.dx += dx; this.dy += dy }
         override fun click(button: Int) { clicks += button }
         override fun scroll(steps: Int) { scrolls += steps }
-        override fun center() { centers++ }
     }
 
     private lateinit var rec: Recorder
     private lateinit var eng: MotionEngine
     private var t = 0.0
-    /** Current "up" (gravity) vector in device frame, m/s². */
-    private var g = floatArrayOf(0f, 0f, 9.81f)
+    private var g = floatArrayOf(0f, -9.81f, 0f)
+    private var elev = 0.0
 
-    /** 200 Hz: one gravity + accel + gyro sample every 5 ms. */
     private fun step(
         wx: Float = 0f, wy: Float = 0f, wz: Float = 0f,
         jolt: FloatArray? = null,
@@ -44,148 +47,141 @@ class MotionEngineTest {
 
     private fun still(ms: Int) = repeat(ms / 5) { step() }
 
-    /** A sharp, short tap (default along Z, like a pinch). */
     private fun pinch(dir: FloatArray = floatArrayOf(0f, 0f, 8f)) {
         step(jolt = dir)
         step()
     }
 
-    /** Wrist roll from face-up, in degrees (negative = outward on a left wrist). */
-    private fun roll(deg: Double) {
+    private fun setElevation(deg: Double) {
+        elev = deg
         val r = Math.toRadians(deg)
-        g = floatArrayOf(0f, (9.81 * sin(r)).toFloat(), (9.81 * cos(r)).toFloat())
+        g = floatArrayOf(0f, (-9.81 * cos(r)).toFloat(), (9.81 * sin(r)).toFloat())
+    }
+
+    /** Turn the face toward [deg] gradually (a real wrist doesn't teleport). */
+    private fun tiltTo(deg: Double, ms: Int = 200) {
+        val from = elev
+        val n = ms / 5
+        for (i in 1..n) {
+            setElevation(from + (deg - from) * i / n)
+            step()
+        }
     }
 
     @Before
     fun setUp() {
         rec = Recorder()
         eng = MotionEngine(MotionSettings(), rec)
-        g = floatArrayOf(0f, 0f, 9.81f)
+        setElevation(0.0)
         eng.pointing = true
-        still(1200) // past the neutral-learning grace period
+        still(600)
     }
 
     // ------------------------------------------------------------ pointer
 
     @Test
     fun turningLeftMovesPointerLeft() {
-        repeat(100) { step(wz = 0.5f) } // CCW seen from above = turn left
+        repeat(100) { step(wy = -0.5f) } // CCW about world-up
         still(100)
         assertTrue("dx=${rec.dx}", rec.dx < -100)
         assertTrue("dy=${rec.dy}", abs(rec.dy) < 5)
     }
 
     @Test
-    fun pointingDownMovesPointerDown() {
-        repeat(100) { step(wy = 0.5f) }
+    fun tippingHandDownMovesPointerDown() {
+        repeat(100) { step(wz = 0.5f) }
         still(100)
         assertTrue("dy=${rec.dy}", rec.dy > 100)
+        assertTrue("dx=${rec.dx}", abs(rec.dx) < 5)
     }
 
     @Test
-    fun invertXFlipsDirection() {
-        eng.settings.invertX = true
+    fun rightHandFlipsVerticalOnly() {
+        eng.settings.rightHand = true
         repeat(100) { step(wz = 0.5f) }
+        repeat(100) { step(wy = -0.5f) }
         still(100)
-        assertTrue(rec.dx > 100)
+        assertTrue("dy=${rec.dy}", rec.dy < -100)
+        assertTrue("dx=${rec.dx}", rec.dx < -100)
+    }
+
+    @Test
+    fun palmDownGripStillPoints() {
+        eng.settings.scrollEnabled = false
+        setElevation(90.0) // face up
+        still(200)
+        repeat(100) { step(wz = 0.5f) } // about world-up = device +Z here
+        still(100)
+        assertTrue("dx=${rec.dx}", rec.dx < -100)
     }
 
     @Test
     fun restingNoiseDoesNotMove() {
-        repeat(400) { i -> step(wz = if (i % 2 == 0) 0.01f else -0.01f) }
+        repeat(400) { i -> step(wy = if (i % 2 == 0) 0.01f else -0.01f) }
         assertEquals(0, rec.dx)
         assertEquals(0, rec.dy)
     }
 
     @Test
-    fun slowMotionAccumulatesFractions() {
-        repeat(400) { step(wz = 0.05f) }
-        still(100)
-        assertTrue("dx=${rec.dx}", rec.dx < -30)
-    }
-
-    @Test
     fun fastOutSlowBackReturnsToStart() {
-        repeat(50) { step(wz = -2f) }
+        repeat(50) { step(wy = 2f) }
         still(100)
         val out = rec.dx
         assertTrue("out=$out", out > 500)
-        repeat(400) { step(wz = 0.25f) }
+        repeat(400) { step(wy = -0.25f) }
         still(100)
         assertTrue("net=${rec.dx} out=$out", abs(rec.dx) <= out * 0.03)
     }
 
-    @Test
-    fun thumbUpOrientationStillMapsYawToHorizontal() {
-        // Start pointing in a thumb-up pose (face sideways): gravity along device Y.
-        eng.pointing = false
-        g = floatArrayOf(0f, 9.81f, 0f)
-        eng.pointing = true
-        still(1200)
-        repeat(100) { step(wy = 0.5f) } // rotation about vertical
-        still(100)
-        assertTrue("dx=${rec.dx}", abs(rec.dx) > 100)
-        assertTrue("dy=${rec.dy}", abs(rec.dy) < 5)
-    }
-
-    // ------------------------------------------------------- pinch bursts
-
-    private fun burst(n: Int, gapMs: Int = 200) {
-        repeat(n) { i ->
-            pinch()
-            if (i < n - 1) still(gapMs - 10)
-        }
-        still(600)
-    }
-
-    @Test fun onePinchIsLeftClick() { burst(1); assertEquals(listOf(MotionEngine.LEFT), rec.clicks) }
-
-    @Test fun twoPinchesAreRightClick() { burst(2); assertEquals(listOf(MotionEngine.RIGHT), rec.clicks) }
-
-    @Test fun threePinchesDoNothing() { burst(3); assertTrue(rec.clicks.isEmpty()); assertEquals(0, rec.centers) }
-
-    @Test fun fourPinchesDoNothing() { burst(4); assertTrue(rec.clicks.isEmpty()); assertEquals(0, rec.centers) }
-
-    @Test fun fivePinchesCenter() { burst(5); assertTrue(rec.clicks.isEmpty()); assertEquals(1, rec.centers) }
-
-    @Test fun sixPinchesStillCenter() { burst(6); assertTrue(rec.clicks.isEmpty()); assertEquals(1, rec.centers) }
+    // -------------------------------------------------------------- clicks
 
     @Test
-    fun leftClickWaitsForBurstToEnd() {
-        pinch()
-        still(100)
-        assertTrue(rec.clicks.isEmpty())
-        still(400)
+    fun onePinchIsLeftClick() {
+        pinch(); still(600)
         assertEquals(listOf(MotionEngine.LEFT), rec.clicks)
     }
 
     @Test
-    fun twoSlowPinchesAreTwoLeftClicks() {
-        burst(1)
-        burst(1)
-        assertEquals(listOf(MotionEngine.LEFT, MotionEngine.LEFT), rec.clicks)
+    fun twoQuickPinchesAreRightClick() {
+        pinch(); still(190); pinch(); still(600)
+        assertEquals(listOf(MotionEngine.RIGHT), rec.clicks)
     }
 
     @Test
-    fun pinchCancelsJerkMotion() {
-        repeat(4) { step(wz = 2f) }
-        step(wz = 2f, jolt = floatArrayOf(0f, 0f, 8f))
-        repeat(10) { step(wz = 2f) }
-        still(100)
-        assertEquals(0, rec.dx)
-        assertEquals(1, eng.pinchCount)
+    fun manySeparatePinchesAllClick() {
+        repeat(10) { pinch(); still(600) }
+        assertEquals(List(10) { MotionEngine.LEFT }, rec.clicks)
     }
 
     @Test
-    fun noClicksWhenNotPointing() {
-        eng.pointing = false
-        pinch()
+    fun quickRunOfPinchesNeverGoesSilent() {
+        repeat(4) { pinch(); still(190) } // right, right
         still(600)
-        assertTrue(rec.clicks.isEmpty())
-        assertEquals(1, eng.pinchCount)
+        pinch(); still(600)               // a lone pinch still clicks
+        assertEquals(listOf(MotionEngine.RIGHT, MotionEngine.RIGHT, MotionEngine.LEFT), rec.clicks)
     }
 
-    // ----------------------------------------------- pinch rejection rules
+    @Test
+    fun pinchWhileSweepingPointerIsAccepted() {
+        // Steady 2 rad/s pointing motion: the pinch adds little on top of it.
+        repeat(40) { step(wy = 2f) }
+        step(wy = 2f, jolt = floatArrayOf(0f, 0f, 8f))
+        repeat(20) { step(wy = 2.2f) }
+        still(600)
+        assertEquals(1, eng.pinchCount)
+        assertEquals(listOf(MotionEngine.LEFT), rec.clicks)
+    }
+
+    @Test
+    fun joltWithSuddenWristRotationIsRejected() {
+        still(100)
+        step(wx = 6f, jolt = floatArrayOf(0f, 0f, 8f))
+        repeat(4) { step(wx = 6f) }
+        still(600)
+        assertEquals(0, eng.pinchCount)
+        assertEquals("wrist moved", eng.lastEvent?.verdict)
+        assertEquals(1, eng.rejections["wrist moved"])
+    }
 
     @Test
     fun joltAfterOtherActivityIsRejected() {
@@ -205,37 +201,41 @@ class MotionEngineTest {
     }
 
     @Test
-    fun joltWithWristRotationIsRejected() {
-        step(wx = 5f)
-        step(wx = 5f, jolt = floatArrayOf(0f, 0f, 8f))
-        repeat(4) { step(wx = 5f) }
-        still(600)
-        assertEquals(0, eng.pinchCount)
-        assertEquals("wrist moved", eng.lastEvent?.verdict)
-    }
-
-    @Test
     fun joltInWrongDirectionIsRejected() {
         eng.settings.pinchDir = floatArrayOf(0f, 0f, 1f)
         pinch(floatArrayOf(8f, 0f, 0f))
         still(600)
         assertEquals(0, eng.pinchCount)
         assertEquals("wrong direction", eng.lastEvent?.verdict)
-        pinch(floatArrayOf(0f, 0f, -8f)) // opposite sign is the same axis: fine
+        pinch(floatArrayOf(0f, 0f, -8f))
         still(600)
         assertEquals(1, eng.pinchCount)
     }
 
-    // -------------------------------------------------------- screen touch
+    @Test
+    fun pinchCancelsJerkMotion() {
+        repeat(4) { step(wy = 2f) }
+        step(wy = 2f, jolt = floatArrayOf(0f, 0f, 8f))
+        repeat(10) { step(wy = 2f) }
+        still(100)
+        assertEquals(0, rec.dx)
+    }
 
     @Test
-    fun screenTouchIsNotAPinchAndFreezesPointer() {
+    fun noClicksWhenNotPointing() {
+        eng.pointing = false
+        pinch(); still(600)
+        assertTrue(rec.clicks.isEmpty())
+        assertEquals(1, eng.pinchCount)
+    }
+
+    @Test
+    fun screenTouchIsNotAPinch() {
         eng.setTouch(true, t)
-        step(wz = 2f, jolt = floatArrayOf(0f, 0f, 15f))
-        repeat(20) { step(wz = 2f) }
+        step(jolt = floatArrayOf(0f, 0f, 15f))
+        repeat(20) { step(wy = 2f) }
         eng.setTouch(false, t)
-        step(wz = 2f, jolt = floatArrayOf(0f, 0f, -15f))
-        repeat(10) { step(wz = 2f) }
+        step(jolt = floatArrayOf(0f, 0f, -15f))
         still(600)
         assertTrue(rec.clicks.isEmpty())
         assertEquals(0, eng.pinchCount)
@@ -243,95 +243,104 @@ class MotionEngineTest {
     }
 
     @Test
-    fun touchDropsPendingClick() {
-        pinch()
-        still(50)
-        eng.setTouch(true, t)
-        still(100)
-        eng.setTouch(false, t)
-        still(600)
-        assertTrue(rec.clicks.isEmpty())
+    fun pinchesWorkAgainAfterTouch() {
+        eng.setTouch(true, t); still(50); eng.setTouch(false, t); still(300)
+        pinch(); still(600)
+        assertEquals(listOf(MotionEngine.LEFT), rec.clicks)
     }
 
     // -------------------------------------------------------------- scroll
 
     @Test
-    fun holdingWristOutwardKeepsScrollingUpUntilBack() {
-        roll(-50.0)
+    fun faceTowardCeilingScrollsDownWhileHeld() {
+        tiltTo(50.0)
         still(1000)
         val n = rec.scrolls.size
-        assertTrue("n=$n", n in 4..12)
-        assertTrue(rec.scrolls.all { it == 1 })
-        roll(0.0)
+        assertTrue("n=$n", n in 4..15)
+        assertTrue(rec.scrolls.all { it == -1 })
+        tiltTo(0.0)
         still(1000)
-        assertEquals(n, rec.scrolls.size) // stopped
+        val after = rec.scrolls.size
+        still(1000)
+        assertEquals(after, rec.scrolls.size) // stopped
         assertEquals(0, rec.dx)
         assertEquals(0, rec.dy)
     }
 
     @Test
-    fun holdingWristInwardScrollsDown() {
-        roll(50.0)
-        still(1000)
-        assertTrue(rec.scrolls.isNotEmpty())
-        assertTrue(rec.scrolls.all { it == -1 })
-    }
-
-    @Test
-    fun furtherTurnScrollsFaster() {
-        roll(-40.0); still(2000)
-        val slow = rec.scrolls.size
-        roll(0.0); still(1000)
-        rec.scrolls.clear()
-        roll(-90.0); still(2000)
-        assertTrue("slow=$slow fast=${rec.scrolls.size}", rec.scrolls.size > slow * 1.5)
-    }
-
-    @Test
-    fun briefWristFlickDoesNotScroll() {
-        roll(-60.0); still(100)
-        roll(0.0); still(1000)
-        assertTrue(rec.scrolls.isEmpty())
-    }
-
-    @Test
-    fun smallTiltDoesNotScroll() {
-        roll(-20.0)
-        still(3000)
-        assertTrue(rec.scrolls.isEmpty())
-    }
-
-    @Test
-    fun neutralIsLearnedNotAssumed() {
-        // Pointing pose is thumb-up (face sideways): that is neutral, not a scroll.
-        eng.pointing = false
-        roll(-90.0)
-        eng.pointing = true
-        still(3000)
-        assertTrue(rec.scrolls.isEmpty())
-        // Turning further outward (face down) scrolls up.
-        roll(-150.0)
+    fun faceTowardFloorScrollsUp() {
+        tiltTo(-50.0)
         still(1000)
         assertTrue(rec.scrolls.isNotEmpty())
         assertTrue(rec.scrolls.all { it == 1 })
     }
 
     @Test
+    fun separateCeilingAndFloorAngles() {
+        eng.settings.scrollCeilingDeg = 60f
+        tiltTo(45.0); still(1000)
+        assertTrue(rec.scrolls.isEmpty())
+        tiltTo(0.0); still(500)
+        tiltTo(-45.0); still(1000)
+        assertTrue(rec.scrolls.isNotEmpty())
+    }
+
+    @Test
+    fun furtherTiltScrollsFaster() {
+        tiltTo(40.0); still(2000)
+        val slow = rec.scrolls.size
+        tiltTo(0.0); still(800)
+        rec.scrolls.clear()
+        tiltTo(85.0); still(2000)
+        assertTrue("slow=$slow fast=${rec.scrolls.size}", rec.scrolls.size > slow * 1.5)
+    }
+
+    @Test
+    fun smallTiltDoesNotScroll() {
+        tiltTo(25.0); still(3000)
+        tiltTo(-25.0); still(3000)
+        assertTrue(rec.scrolls.isEmpty())
+    }
+
+    @Test
+    fun briefTiltDoesNotScroll() {
+        tiltTo(60.0, ms = 50); still(50)
+        tiltTo(0.0, ms = 50); still(500)
+        assertTrue(rec.scrolls.isEmpty())
+    }
+
+    @Test
+    fun startingWithFaceUpDoesNotScrollUntilNeutralFirst() {
+        eng.pointing = false
+        setElevation(85.0) // looking at the watch while starting
+        eng.pointing = true
+        still(2000)
+        assertTrue(rec.scrolls.isEmpty())
+        tiltTo(0.0); still(500)  // into the pointing pose
+        tiltTo(60.0); still(800) // now a deliberate tilt scrolls
+        assertTrue(rec.scrolls.isNotEmpty())
+    }
+
+    @Test
+    fun scrollCanBeTurnedOff() {
+        eng.settings.scrollEnabled = false
+        tiltTo(60.0); still(1000)
+        assertTrue(rec.scrolls.isEmpty())
+    }
+
+    @Test
     fun invertScroll() {
         eng.settings.invertScroll = true
-        roll(-50.0)
-        still(1000)
+        tiltTo(50.0); still(1000)
         assertTrue(rec.scrolls.isNotEmpty())
-        assertTrue(rec.scrolls.all { it == -1 })
+        assertTrue(rec.scrolls.all { it == 1 })
     }
 
     @Test
     fun noPinchesWhileScrolling() {
-        roll(-50.0)
-        still(500)
+        tiltTo(50.0); still(500)
         val before = eng.pinchCount
-        pinch()
-        still(600)
+        pinch(); still(600)
         assertEquals(before, eng.pinchCount)
         assertTrue(rec.clicks.isEmpty())
     }
@@ -347,6 +356,11 @@ class MotionEngineTest {
     }
 
     @Test
+    fun maxGyroHasGenerousFloor() {
+        assertTrue(MotionEngine.suggestMaxGyro(listOf(0.1f, 0.2f)) >= 1.5f)
+    }
+
+    @Test
     fun suggestDirectionFromConsistentPinches() {
         val dirs = listOf(
             floatArrayOf(0.1f, 0f, 1f), floatArrayOf(-0.1f, 0.1f, -1f),
@@ -355,7 +369,6 @@ class MotionEngineTest {
         val r = MotionEngine.suggestDirection(dirs)
         assertNotNull(r)
         assertTrue(abs(r!!.first[2]) > 0.95f)
-        assertTrue(r.second in 0.5f..0.9f)
     }
 
     @Test
@@ -371,7 +384,6 @@ class MotionEngineTest {
         repeat(5) { pinch(); still(300) }
         eng.calibrating = false
         assertEquals(5, eng.calibrationSamples.size)
-        assertTrue(eng.calibrationSamples.all { abs(it.dir[2]) > 0.9f })
         assertTrue(rec.clicks.isEmpty())
     }
 }

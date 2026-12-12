@@ -281,17 +281,5 @@ object HidController {
         return ok
     }
 
-    /** Jumps the pointer to a screen position (fractions 0..1) via the absolute report. */
-    fun sendAbsolute(fx: Float, fy: Float): Boolean {
-        val h = hid
-        val d = host ?: return false
-        if (h == null) return false
-        val ok = try {
-            h.sendReport(d, HidReports.ABS_ID, HidReports.absolute(fx, fy))
-        } catch (e: Exception) { false }
-        log(if (ok) "Pointer centred" else "Centre report failed", if (ok) Level.OK else Level.WARN)
-        return ok
-    }
-
     fun postDelayed(delayMs: Long, r: () -> Unit) = handler.postDelayed(r, delayMs)
 }

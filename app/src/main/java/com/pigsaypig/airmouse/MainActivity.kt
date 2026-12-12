@@ -14,7 +14,9 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
@@ -22,10 +24,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.pigsaypig.airmouse.core.MotionEngine
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.sign
 
 /**
- * Main pad. Tap = left click, hold = start/pause pointing, crown = scroll.
+ * Main screen, two modes:
+ *  - Air: hold = start/pause pointing, tap = left click.
+ *  - Trackpad: drag = move, tap = left, double tap = right, two-finger tap = middle.
+ * Crown scrolls in both. Swipe-to-dismiss is off (it would fight dragging);
+ * press the crown to leave.
  */
 @SuppressLint("SetTextI18n", "ClickableViewAccessibility")
 class MainActivity : Activity() {
@@ -36,6 +43,17 @@ class MainActivity : Activity() {
     private lateinit var hintView: TextView
     private lateinit var pad: FrameLayout
     private var crownAcc = 0f
+
+    // Trackpad finger tracking.
+    private var lastX = 0f
+    private var lastY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+    private var twoFinger = false
+    private var twoFingerDownT = 0L
+    private var twoFingerMoved = false
+    private val slop by lazy { ViewConfiguration.get(this).scaledTouchSlop.toFloat() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,24 +101,47 @@ class MainActivity : Activity() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
+
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent) = true
 
+            // Air mode: tap = click right away.
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                if (HidController.isConnected) {
+                if (!MotionController.trackpadMode && HidController.isConnected) {
                     MotionController.clickFromScreen(MotionEngine.LEFT)
-                    pad.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                }
+                return true
+            }
+
+            // Trackpad mode: tap waits briefly to tell it from a double tap.
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (MotionController.trackpadMode && !dragging) MotionController.clickFromScreen(MotionEngine.LEFT)
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent) = true
+
+            // Right click only when the second tap lifts without dragging, so a quick
+            // re-touch to keep moving the pointer isn't a right click.
+            override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                if (MotionController.trackpadMode && e.actionMasked == MotionEvent.ACTION_UP && !dragging) {
+                    MotionController.clickFromScreen(MotionEngine.RIGHT)
                 }
                 return true
             }
 
             override fun onLongPress(e: MotionEvent) {
+                if (MotionController.trackpadMode) return
                 MotionController.pointing = !MotionController.pointing
                 pad.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 refresh()
             }
         })
-        pad.setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
+        pad.setOnTouchListener { _, ev ->
+            if (MotionController.trackpadMode) trackpadTouch(ev)
+            detector.onTouchEvent(ev)
+            true
+        }
         setContentView(pad)
         pad.requestFocus()
 
@@ -112,6 +153,44 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
         val needed = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isEmpty()) HidService.start(this) else requestPermissions(needed.toTypedArray(), 1)
+    }
+
+    /** Finger movement → pointer movement, plus two-finger tap → middle click. */
+    private fun trackpadTouch(ev: MotionEvent) {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x; downY = ev.y
+                lastX = ev.x; lastY = ev.y
+                dragging = false
+                twoFinger = false
+                MotionController.trackpadReset()
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> if (ev.pointerCount == 2 && !dragging) {
+                twoFinger = true
+                twoFingerMoved = false
+                twoFingerDownT = ev.eventTime
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (twoFinger) {
+                    if (hypot(ev.x - downX, ev.y - downY) > slop * 2) twoFingerMoved = true
+                    return
+                }
+                if (!dragging && hypot(ev.x - downX, ev.y - downY) > slop) {
+                    dragging = true
+                    lastX = ev.x; lastY = ev.y
+                }
+                if (dragging) {
+                    MotionController.trackpadMove(ev.x - lastX, ev.y - lastY)
+                    lastX = ev.x; lastY = ev.y
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> if (twoFinger && !twoFingerMoved &&
+                ev.eventTime - twoFingerDownT < 400
+            ) {
+                MotionController.clickFromScreen(MotionEngine.MIDDLE)
+                twoFingerMoved = true // only once per gesture
+            }
+        }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -132,13 +211,18 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         ui.removeCallbacksAndMessages(null)
+        MotionController.clearTouch()
         super.onPause()
     }
 
     override fun onDestroy() {
-        // Leaving the app (swipe away) pauses pointing so the arm can move freely.
         if (isFinishing) MotionController.pointing = false
         super.onDestroy()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        MotionController.onScreenTouch(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     private val refreshLoop = object : Runnable {
@@ -164,38 +248,52 @@ class MainActivity : Activity() {
                 connView.setTextColor(Color.YELLOW)
             }
         }
-        if (MotionController.pointing && MotionController.engine.scrolling) {
-            modeView.text = "SCROLLING"
-            modeView.setTextColor(Color.CYAN)
-            hintView.text = "Turn wrist back to stop"
-        } else if (MotionController.pointing) {
-            modeView.text = "POINTING"
-            modeView.setTextColor(Color.GREEN)
-            hintView.text = "Pinch = click · 2× = right · 5× = centre\nHold wrist turned = scroll\nHold screen = pause"
-        } else {
-            modeView.text = "PAUSED"
-            modeView.setTextColor(Color.YELLOW)
-            hintView.text = "Hold screen to start pointing\nTap = click · Crown = scroll"
+        when {
+            MotionController.trackpadMode -> {
+                modeView.text = "TRACKPAD"
+                modeView.setTextColor(Color.rgb(130, 180, 255))
+                hintView.text = "Drag = move · Tap = click\n2× tap = right · 2 fingers = middle\nCrown = scroll"
+            }
+            MotionController.pointing && MotionController.engine.scrolling -> {
+                modeView.text = "SCROLLING"
+                modeView.setTextColor(Color.CYAN)
+                hintView.text = "Turn face back sideways to stop"
+            }
+            MotionController.pointing -> {
+                modeView.text = "POINTING"
+                modeView.setTextColor(Color.GREEN)
+                hintView.text = "Pinch = click · 2× pinch = right\nFace up = scroll down · down = up\nHold screen = pause"
+            }
+            else -> {
+                modeView.text = "PAUSED"
+                modeView.setTextColor(Color.YELLOW)
+                hintView.text = "Hold screen to start pointing\nTap = click · Crown = scroll"
+            }
         }
     }
 
     // Crown → scroll wheel on the host.
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        MotionController.onScreenTouch(ev)
-        return super.dispatchTouchEvent(ev)
-    }
-
     override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
         if (ev.action == MotionEvent.ACTION_SCROLL && ev.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
             crownAcc += ev.getAxisValue(MotionEvent.AXIS_SCROLL)
             while (abs(crownAcc) >= 1f) {
                 val step = sign(crownAcc)
                 crownAcc -= step
-                // Direction is a first guess; flip here if the crown scrolls backwards.
                 MotionController.scrollFromCrown(step.toInt())
             }
             return true
         }
         return super.onGenericMotionEvent(ev)
+    }
+
+    // A side button, if the system passes it to apps, = middle click.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_STEM_1 || keyCode == KeyEvent.KEYCODE_STEM_2 ||
+            keyCode == KeyEvent.KEYCODE_STEM_3
+        ) {
+            if (event.repeatCount == 0) MotionController.clickFromScreen(MotionEngine.MIDDLE)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 }

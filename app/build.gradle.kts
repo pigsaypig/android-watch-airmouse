@@ -11,8 +11,8 @@ android {
         applicationId = "com.pigsaypig.airmouse"
         minSdk = 30
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4"
+        versionCode = 6
+        versionName = "0.5"
     }
 
     // Fixed throwaway debug key, committed on purpose so every CI build has the

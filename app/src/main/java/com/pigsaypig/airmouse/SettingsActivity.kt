@@ -62,6 +62,13 @@ class SettingsActivity : Activity(), HidController.Listener {
         root.addView(statusView)
 
         // ---- Live readout
+        root.addView(section("Mode"))
+        root.addView(toggle("Trackpad mode", { MotionController.trackpadMode }) { MotionController.trackpadMode = it })
+        root.addView(stepper("Trackpad speed", { MotionController.trackpadSpeed }, { MotionController.trackpadSpeed = it },
+            0.25f, 0.5f, 8f) { String.format(Locale.US, "%.2fx", it) })
+        root.addView(toggle("Right-hand wearer", { s.rightHand }) { s.rightHand = it })
+        root.addView(toggle("Buzz on click", { MotionController.hapticClicks }) { MotionController.hapticClicks = it })
+
         root.addView(section("Live sensor readout"))
         liveView = TextView(this).apply {
             textSize = 11f
@@ -84,8 +91,8 @@ class SettingsActivity : Activity(), HidController.Listener {
             0.25f, 0.5f, 30f) { String.format(Locale.US, "%.2f", it) })
         root.addView(stepper("Max wrist move", { s.pinchMaxGyro }, { s.pinchMaxGyro = it },
             0.25f, 0.5f, 8f) { String.format(Locale.US, "%.2f", it) })
-        root.addView(stepper("Pinch gap ms", { s.burstWindowMs.toFloat() }, { s.burstWindowMs = it.toInt() },
-            25f, 200f, 700f) { it.toInt().toString() })
+        root.addView(stepper("Double-pinch ms", { s.doubleWindowMs.toFloat() }, { s.doubleWindowMs = it.toInt() },
+            25f, 150f, 700f) { it.toInt().toString() })
         root.addView(button("Clear direction check") {
             s.pinchDir = null
             MotionController.save()
@@ -101,9 +108,12 @@ class SettingsActivity : Activity(), HidController.Listener {
         root.addView(toggle("Invert up/down", { s.invertY }) { s.invertY = it })
 
         // ---- Scroll
-        root.addView(section("Hold-turn scroll"))
-        root.addView(stepper("Start angle", { s.scrollAngleDeg }, { s.scrollAngleDeg = it },
-            5f, 15f, 80f) { "${it.toInt()}°" })
+        root.addView(section("Tilt scroll"))
+        root.addView(toggle("Tilt scroll", { s.scrollEnabled }) { s.scrollEnabled = it })
+        root.addView(stepper("Face up angle\n(scroll down)", { s.scrollCeilingDeg }, { s.scrollCeilingDeg = it },
+            5f, 10f, 85f) { "${it.toInt()}°" })
+        root.addView(stepper("Face down angle\n(scroll up)", { s.scrollFloorDeg }, { s.scrollFloorDeg = it },
+            5f, 10f, 85f) { "${it.toInt()}°" })
         root.addView(stepper("Scroll speed", { s.scrollRate }, { s.scrollRate = it },
             1f, 1f, 30f) { "${it.toInt()}/s" })
         root.addView(toggle("Invert scroll", { s.invertScroll }) { s.invertScroll = it })
@@ -151,6 +161,7 @@ class SettingsActivity : Activity(), HidController.Listener {
     }
 
     override fun onStop() {
+        MotionController.clearTouch()
         ui.removeCallbacksAndMessages(null)
         if (calibrating) endCalibration()
         MotionController.monitoring = false
@@ -179,19 +190,30 @@ class SettingsActivity : Activity(), HidController.Listener {
             val dir = s.pinchDir
             liveView.text = buildString {
                 append(String.format(Locale.US, "noise   %5.2f\n", eng.noiseLevel))
-                append(String.format(Locale.US, "pinches %d  rejected %d\n", eng.pinchCount, eng.rejectedCount))
-                append("last burst ${eng.lastBurst}\n")
+                append("pinches ${eng.pinchCount}  clicks L${eng.leftClicks} R${eng.rightClicks}\n")
+                append("rejected ${eng.rejectedCount}")
+                if (eng.rejections.isNotEmpty()) {
+                    append(": ")
+                    append(eng.rejections.entries.joinToString(", ") { "${it.key} ${it.value}" })
+                }
+                append("\n")
                 if (e != null) {
                     append(String.format(Locale.US, "jolt  %5.2f / thr %.2f\n", e.peak, s.pinchThreshold))
-                    append(String.format(Locale.US, "wrist %5.2f / max %.2f\n", e.gyroPeak, s.pinchMaxGyro))
+                    append(String.format(Locale.US, "wrist %5.2f / max %.2f\n", e.gyroDelta, s.pinchMaxGyro))
                     if (e.dirMatch >= 0) append(String.format(Locale.US, "match %5.2f / min %.2f\n", e.dirMatch, s.pinchMinCos))
                     else append("match  (no direction set)\n")
                     append("→ ${e.verdict}\n")
                 }
                 append(if (dir != null) "direction check ON\n" else "direction check OFF\n")
-                val off = eng.rollOffsetDeg
-                append(if (off.isNaN()) "wrist  --\n" else String.format(Locale.US, "wrist %+4.0f° (start ±%.0f°)\n", off, s.scrollAngleDeg))
-                append(if (eng.scrolling) "SCROLLING" else if (MotionController.pointing) "pointing" else "paused")
+                val el = eng.faceElevationDeg
+                append(if (el.isNaN()) "face  --\n" else String.format(Locale.US,
+                    "face %+4.0f° (up %.0f° / down %.0f°)\n", el, s.scrollCeilingDeg, s.scrollFloorDeg))
+                append(when {
+                    eng.scrolling -> "SCROLLING"
+                    MotionController.pointing && !eng.scrollArmed -> "pointing (scroll arms at neutral)"
+                    MotionController.pointing -> "pointing"
+                    else -> "paused"
+                })
             }
             ui.postDelayed(this, 250)
         }
@@ -237,7 +259,7 @@ class SettingsActivity : Activity(), HidController.Listener {
             return
         }
         s.pinchThreshold = thr
-        s.pinchMaxGyro = MotionEngine.suggestMaxGyro(top.map { it.gyroPeak })
+        s.pinchMaxGyro = MotionEngine.suggestMaxGyro(top.map { it.gyroDelta })
         val dir = MotionEngine.suggestDirection(top.map { it.dir })
         s.pinchDir = dir?.first
         if (dir != null) s.pinchMinCos = dir.second
