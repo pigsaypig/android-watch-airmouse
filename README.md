@@ -3,20 +3,20 @@
 A Wear OS app (target: Pixel Watch 4) that turns the watch into a Bluetooth air mouse
 for Windows, Android, macOS and iPad: no software needed on the host.
 
-## Status: v0.3, first motion version
-
-Phase 0 proved the Pixel Watch 4 can act as a Bluetooth HID mouse (works with a Windows PC).
+## Status: v0.4
 
 | Action | Input |
 |---|---|
 | Start / pause pointing | Hold the watch screen |
-| Move pointer | Rotate wrist/arm like a laser pointer (gyro, gravity-relative) |
-| Left click | Single pinch (or tap the screen) |
-| Right click | Double pinch |
-| Scroll up / down | Quick wrist turn outward / inward (or the crown) |
+| Move pointer | Point with arm/wrist like a laser pointer (linear, no acceleration) |
+| Left click | 1 pinch (or tap the screen) |
+| Right click | 2 quick pinches |
+| Centre pointer | 5 quick pinches (absolute HID report; re-pair after updating to v0.4) |
+| Scroll | Turn wrist outward (up) / inward (down) and hold; turn back to stop. Crown also scrolls |
 
-Settings (on the watch) has a live sensor readout, pinch calibration, speed,
-thresholds and invert switches.
+Pinch detection checks each jolt: strong enough, quiet just before, short,
+little wrist rotation, and (after calibration) the same direction as your
+calibrated pinches. Settings shows the features and verdict of the last jolt.
 
 ## Layout
 

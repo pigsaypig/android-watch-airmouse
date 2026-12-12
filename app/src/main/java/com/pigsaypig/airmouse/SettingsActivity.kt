@@ -82,8 +82,15 @@ class SettingsActivity : Activity(), HidController.Listener {
         root.addView(toggle("Pinch clicks", { s.pinchEnabled }) { s.pinchEnabled = it })
         root.addView(stepper("Pinch threshold", { s.pinchThreshold }, { s.pinchThreshold = it },
             0.25f, 0.5f, 30f) { String.format(Locale.US, "%.2f", it) })
-        root.addView(stepper("Double-pinch ms", { s.doubleWindowMs.toFloat() }, { s.doubleWindowMs = it.toInt() },
-            25f, 150f, 600f) { it.toInt().toString() })
+        root.addView(stepper("Max wrist move", { s.pinchMaxGyro }, { s.pinchMaxGyro = it },
+            0.25f, 0.5f, 8f) { String.format(Locale.US, "%.2f", it) })
+        root.addView(stepper("Pinch gap ms", { s.burstWindowMs.toFloat() }, { s.burstWindowMs = it.toInt() },
+            25f, 200f, 700f) { it.toInt().toString() })
+        root.addView(button("Clear direction check") {
+            s.pinchDir = null
+            MotionController.save()
+            HidController.log("Pinch direction check off")
+        })
 
         // ---- Pointer
         root.addView(section("Pointer"))
@@ -94,11 +101,11 @@ class SettingsActivity : Activity(), HidController.Listener {
         root.addView(toggle("Invert up/down", { s.invertY }) { s.invertY = it })
 
         // ---- Scroll
-        root.addView(section("Wrist-turn scroll"))
-        root.addView(stepper("Turn threshold", { s.turnThreshold }, { s.turnThreshold = it },
-            0.5f, 2f, 20f) { String.format(Locale.US, "%.1f", it) })
-        root.addView(stepper("Notches per turn", { s.scrollStep.toFloat() }, { s.scrollStep = it.toInt() },
-            1f, 1f, 10f) { it.toInt().toString() })
+        root.addView(section("Hold-turn scroll"))
+        root.addView(stepper("Start angle", { s.scrollAngleDeg }, { s.scrollAngleDeg = it },
+            5f, 15f, 80f) { "${it.toInt()}°" })
+        root.addView(stepper("Scroll speed", { s.scrollRate }, { s.scrollRate = it },
+            1f, 1f, 30f) { "${it.toInt()}/s" })
         root.addView(toggle("Invert scroll", { s.invertScroll }) { s.invertScroll = it })
 
         // ---- Devices
@@ -145,7 +152,7 @@ class SettingsActivity : Activity(), HidController.Listener {
 
     override fun onStop() {
         ui.removeCallbacksAndMessages(null)
-        if (calibrating) endCalibration(null)
+        if (calibrating) endCalibration()
         MotionController.monitoring = false
         if (HidController.listener === this) HidController.listener = null
         MotionController.save()
@@ -168,12 +175,24 @@ class SettingsActivity : Activity(), HidController.Listener {
 
     private val liveTick = object : Runnable {
         override fun run() {
-            liveView.text = String.format(
-                Locale.US,
-                "noise  %5.2f\npinch  %5.2f / thr %.2f\npinches %d  gap %d ms\nturn   %5.1f / thr %.1f\nturns  %d",
-                eng.noiseLevel, eng.lastPinchPeak, s.pinchThreshold, eng.pinchCount, eng.lastPinchGapMs.toInt(),
-                eng.lastTurnPeak, s.turnThreshold, eng.turnCount
-            )
+            val e = eng.lastEvent
+            val dir = s.pinchDir
+            liveView.text = buildString {
+                append(String.format(Locale.US, "noise   %5.2f\n", eng.noiseLevel))
+                append(String.format(Locale.US, "pinches %d  rejected %d\n", eng.pinchCount, eng.rejectedCount))
+                append("last burst ${eng.lastBurst}\n")
+                if (e != null) {
+                    append(String.format(Locale.US, "jolt  %5.2f / thr %.2f\n", e.peak, s.pinchThreshold))
+                    append(String.format(Locale.US, "wrist %5.2f / max %.2f\n", e.gyroPeak, s.pinchMaxGyro))
+                    if (e.dirMatch >= 0) append(String.format(Locale.US, "match %5.2f / min %.2f\n", e.dirMatch, s.pinchMinCos))
+                    else append("match  (no direction set)\n")
+                    append("→ ${e.verdict}\n")
+                }
+                append(if (dir != null) "direction check ON\n" else "direction check OFF\n")
+                val off = eng.rollOffsetDeg
+                append(if (off.isNaN()) "wrist  --\n" else String.format(Locale.US, "wrist %+4.0f° (start ±%.0f°)\n", off, s.scrollAngleDeg))
+                append(if (eng.scrolling) "SCROLLING" else if (MotionController.pointing) "pointing" else "paused")
+            }
             ui.postDelayed(this, 250)
         }
     }
@@ -196,32 +215,41 @@ class SettingsActivity : Activity(), HidController.Listener {
             ui.postDelayed({
                 if (!calibrating) return@postDelayed
                 MotionController.onSensorThread {
-                    val peaks = ArrayList(eng.calibrationPeaks)
+                    val samples = ArrayList(eng.calibrationSamples)
                     eng.calibrating = false
-                    ui.post {
-                        if (calibrating) endCalibration(MotionEngine.suggestPinchThreshold(noise, peaks), noise, peaks)
-                    }
+                    ui.post { if (calibrating) endCalibration(noise, samples) }
                 }
             }, 7000)
         }, 2500)
     }
 
-    private fun endCalibration(thr: Float?, noise: Float = 0f, peaks: List<Float> = emptyList()) {
+    private fun endCalibration(noise: Float = 0f, samples: List<MotionEngine.CalibSample>? = null) {
         calibrating = false
         MotionController.onSensorThread { eng.calibrating = false }
-        val peakText = peaks.sortedDescending().take(5).joinToString(" ") { fmt(it) }
-        if (thr != null) {
-            s.pinchThreshold = thr
-            MotionController.save()
-            refreshers.forEach { it() }
-            calibView.text = "Threshold set to ${fmt(thr)}"
-            HidController.log("Calibrated: noise ${fmt(noise)}, peaks [$peakText] → thr ${fmt(thr)}", Level.OK)
-        } else if (peaks.isNotEmpty() || noise > 0f) {
+        if (samples == null) { calibView.text = ""; return }
+        // The 5 strongest jolts are taken as the pinches.
+        val top = samples.sortedByDescending { it.peak }.take(5)
+        val peakText = top.joinToString(" ") { fmt(it.peak) }
+        val thr = MotionEngine.suggestPinchThreshold(noise, top.map { it.peak })
+        if (thr == null) {
             calibView.text = "Not enough clear pinches. Try again"
             HidController.log("Calibration failed: noise ${fmt(noise)}, peaks [$peakText]", Level.WARN)
-        } else {
-            calibView.text = ""
+            return
         }
+        s.pinchThreshold = thr
+        s.pinchMaxGyro = MotionEngine.suggestMaxGyro(top.map { it.gyroPeak })
+        val dir = MotionEngine.suggestDirection(top.map { it.dir })
+        s.pinchDir = dir?.first
+        if (dir != null) s.pinchMinCos = dir.second
+        MotionController.save()
+        refreshers.forEach { it() }
+        calibView.text = "Done. Threshold ${fmt(thr)}" +
+            if (dir != null) "\nDirection check ON" else "\nNo clear direction"
+        HidController.log(
+            "Calibrated: noise ${fmt(noise)}, peaks [$peakText] → thr ${fmt(thr)}, " +
+                "max wrist ${fmt(s.pinchMaxGyro)}, direction ${if (dir != null) "min ${fmt(dir.second)}" else "off"}",
+            Level.OK
+        )
     }
 
     private fun fmt(v: Float) = String.format(Locale.US, "%.2f", v)

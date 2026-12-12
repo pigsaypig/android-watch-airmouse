@@ -11,6 +11,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.pigsaypig.airmouse.core.HidReports
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,7 +25,6 @@ import java.util.Locale
 object HidController {
 
     private const val TAG = "AirMouse"
-    private const val REPORT_ID = 1
     private const val MAX_RETRIES = 5
 
     enum class Level { INFO, OK, WARN, FAIL }
@@ -56,19 +56,6 @@ object HidController {
     private var running = false
     private var retries = 0
 
-    // HID mouse report descriptor (report ID 1: 3 buttons, X, Y, wheel)
-    private val mouseDescriptor = byteArrayOf(
-        0x05, 0x01, 0x09, 0x02, 0xA1.toByte(), 0x01,
-        0x85.toByte(), 0x01,
-        0x09, 0x01, 0xA1.toByte(), 0x00,
-        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
-        0x95.toByte(), 0x03, 0x75, 0x01, 0x81.toByte(), 0x02,
-        0x95.toByte(), 0x01, 0x75, 0x05, 0x81.toByte(), 0x03,
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
-        0x15, 0x81.toByte(), 0x25, 0x7F, 0x75, 0x08, 0x95.toByte(), 0x03,
-        0x81.toByte(), 0x06,
-        0xC0.toByte(), 0xC0.toByte()
-    )
 
     // ------------------------------------------------------------- logging
 
@@ -163,7 +150,7 @@ object HidController {
         val ctx = appContext ?: return
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "Watch Air Mouse", "Pixel Watch air mouse", "pigsaypig",
-            BluetoothHidDevice.SUBCLASS1_MOUSE, mouseDescriptor
+            BluetoothHidDevice.SUBCLASS1_MOUSE, HidReports.descriptor
         )
         val ok = try {
             h.registerApp(sdp, null, null, ctx.mainExecutor, hidCallback)
@@ -220,7 +207,13 @@ object HidController {
 
         override fun onGetReport(device: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
             log("Host asked for report (type $type id $id)")
-            hid?.replyReport(device, type, id, ByteArray(4))
+            val h = hid ?: return
+            when (id.toInt()) {
+                HidReports.REL_ID -> h.replyReport(device, type, id, HidReports.relative(0, 0, 0, 0))
+                // Never answer zeros for the absolute report: that means "top-left corner".
+                HidReports.ABS_ID -> h.replyReport(device, type, id, HidReports.absolute(0.5f, 0.5f))
+                else -> h.reportError(device, BluetoothHidDevice.ERROR_RSP_INVALID_RPT_ID)
+            }
         }
 
         override fun onSetProtocol(device: BluetoothDevice, protocol: Byte) {
@@ -276,13 +269,8 @@ object HidController {
             if (!quiet) log("Not connected to a host", Level.WARN)
             return false
         }
-        val report = byteArrayOf(
-            buttons.toByte(),
-            dx.coerceIn(-127, 127).toByte(),
-            dy.coerceIn(-127, 127).toByte(),
-            wheel.coerceIn(-127, 127).toByte()
-        )
-        val ok = try { h.sendReport(d, REPORT_ID, report) } catch (e: Exception) { false }
+        val report = HidReports.relative(buttons, dx, dy, wheel)
+        val ok = try { h.sendReport(d, HidReports.REL_ID, report) } catch (e: Exception) { false }
         if (!ok) {
             val now = System.currentTimeMillis()
             if (!quiet || now - lastFailLog > 5000) {
@@ -290,6 +278,18 @@ object HidController {
                 log("sendReport failed", Level.FAIL)
             }
         }
+        return ok
+    }
+
+    /** Jumps the pointer to a screen position (fractions 0..1) via the absolute report. */
+    fun sendAbsolute(fx: Float, fy: Float): Boolean {
+        val h = hid
+        val d = host ?: return false
+        if (h == null) return false
+        val ok = try {
+            h.sendReport(d, HidReports.ABS_ID, HidReports.absolute(fx, fy))
+        } catch (e: Exception) { false }
+        log(if (ok) "Pointer centred" else "Centre report failed", if (ok) Level.OK else Level.WARN)
         return ok
     }
 

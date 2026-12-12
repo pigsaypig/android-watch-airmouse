@@ -1,10 +1,11 @@
 package com.pigsaypig.airmouse.core
 
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sign
 import kotlin.math.sqrt
 
 /** User-tunable settings. Units noted per field. */
@@ -14,15 +15,32 @@ class MotionSettings(
     var invertX: Boolean = false,
     var invertY: Boolean = false,
     var invertScroll: Boolean = false,
+
     var pinchEnabled: Boolean = true,
-    /** Sample-to-sample accelerometer change (m/s²) that counts as a pinch. */
+    /** Sample-to-sample accelerometer change (m/s²) that starts a pinch candidate. */
     var pinchThreshold: Float = 4.0f,
-    /** Forearm roll rate (rad/s) that counts as a scroll wrist-turn. */
-    var turnThreshold: Float = 6.0f,
-    /** Max gap between two pinches for a right-click (ms). */
-    var doubleWindowMs: Int = 300,
-    /** Wheel notches per wrist-turn. */
-    var scrollStep: Int = 1,
+    /** A pinch barely rotates the wrist: reject candidates with more rotation (rad/s). */
+    var pinchMaxGyro: Float = 3.0f,
+    /** Calibrated jolt direction (unit vector, device frame) or null = no direction check. */
+    var pinchDir: FloatArray? = null,
+    /** Minimum |cos| between a jolt and [pinchDir]. */
+    var pinchMinCos: Float = 0.6f,
+    /** Max gap between pinches in one burst (ms). */
+    var burstWindowMs: Int = 350,
+
+    /** Wrist turn from neutral (degrees) that starts scrolling. Stops at 60% of this. */
+    var scrollAngleDeg: Float = 35f,
+    /** Scroll speed at the start angle (wheel notches per second). Rises with angle. */
+    var scrollRate: Float = 6f,
+)
+
+/** Per-candidate pinch features, for the tuning readout. */
+data class PinchEvent(
+    val peak: Float,
+    val gyroPeak: Float,
+    /** |cos| to the calibrated direction, or -1 if no direction is set. */
+    val dirMatch: Float,
+    val verdict: String,
 )
 
 /**
@@ -41,31 +59,45 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         fun move(dx: Int, dy: Int)
         fun click(button: Int)
         fun scroll(steps: Int)
+        /** Put the pointer in the middle of the screen. */
+        fun center()
     }
 
     companion object {
         const val LEFT = 1
         const val RIGHT = 2
+        const val CENTER_PINCHES = 5
 
         const val OUTPUT_INTERVAL_MS = 10.0
         /** Motion is held this long before sending so a pinch can cancel it. */
         const val OUTPUT_DELAY_MS = 35.0
-        const val PINCH_RING_MS = 60.0
+        /** A pinch candidate is judged over this window. */
+        const val PINCH_EVENT_MS = 60.0
+        /** The jolt must have died down to below half the threshold by this time. */
+        const val PINCH_SETTLE_MS = 40.0
         const val PINCH_REFRACTORY_MS = 150.0
+        /** Activity in this window before a candidate means it isn't an isolated tap. */
+        const val PINCH_QUIET_BEFORE_MS = 100.0
         const val FREEZE_AFTER_PINCH_MS = 150.0
-        /** Pinches are ignored while the arm is swinging faster than this (rad/s). */
-        const val PINCH_MAX_GYRO = 4.0f
-        const val TURN_QUIET_RATE = 1.5f
-        const val TURN_QUIET_MS = 150.0
-        const val TURN_RETURN_IGNORE_MS = 700.0
-        const val FREEZE_AFTER_TURN_MS = 150.0
-        const val DEADZONE = 0.02f
-        const val SMOOTHING = 0.5f
+
+        const val SCROLL_DWELL_MS = 180.0
+        const val SCROLL_STOP_FRACTION = 0.6f
+        const val SCROLL_MAX_FACTOR = 3f
+        const val FREEZE_AFTER_SCROLL_MS = 250.0
+        /** Neutral wrist angle is learned only after pointing has run this long. */
+        const val NEUTRAL_GRACE_MS = 1000.0
+        /** Time constant of neutral adaptation (ms). */
+        const val NEUTRAL_TAU_MS = 3000.0
+        /** Gravity across the forearm must be at least this (fraction of g) to judge roll. */
+        const val ROLL_MIN_COMPONENT = 0.35f
+
         /**
          * Counts per radian at speed 1.0. Strictly linear (no acceleration):
          * the same wrist angle always moves the pointer the same distance.
          */
         const val GAIN = 1500f
+        const val DEADZONE = 0.02f
+        const val SMOOTHING = 0.5f
         const val NOISE_DECAY = 0.9965f
         const val GRAVITY_LP = 0.05f
         /** Ignore pinches / freeze pointer this long after a finger leaves the screen. */
@@ -81,6 +113,35 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
             if (weakest <= noise * 1.5f) return null
             return max(noise * 1.8f, noise + 0.4f * (weakest - noise))
         }
+
+        /** Max gyro allowed during a pinch: generous margin over what calibration saw. */
+        fun suggestMaxGyro(gyroPeaks: List<Float>): Float =
+            if (gyroPeaks.isEmpty()) 3f else (gyroPeaks.max() * 1.6f).coerceIn(1f, 6f)
+
+        /**
+         * Average jolt direction from calibration (sign-aligned), plus the minimum
+         * |cos| to accept. Null when pinches don't share a clear direction.
+         */
+        fun suggestDirection(dirs: List<FloatArray>): Pair<FloatArray, Float>? {
+            if (dirs.size < 3) return null
+            val ref = dirs[0]
+            val sum = FloatArray(3)
+            for (d in dirs) {
+                val s = if (dot(d, ref) < 0) -1f else 1f
+                for (i in 0..2) sum[i] += s * d[i]
+            }
+            val mean = normalized(sum) ?: return null
+            val cosines = dirs.map { abs(dot(it, mean)) }
+            if (cosines.average() < 0.8) return null
+            return mean to (cosines.min() - 0.15f).coerceIn(0.5f, 0.9f)
+        }
+
+        fun dot(a: FloatArray, b: FloatArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+        fun normalized(v: FloatArray): FloatArray? {
+            val n = sqrt(dot(v, v))
+            return if (n < 1e-6f) null else floatArrayOf(v[0] / n, v[1] / n, v[2] / n)
+        }
     }
 
     // ------------------------------------------------------------ control
@@ -88,24 +149,43 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     /** When false, nothing is sent to the host (stats still update). */
     var pointing = false
         set(value) {
-            if (field != value) resetMotion()
+            if (field != value) {
+                resetMotion()
+                pointingStartT = Double.NaN // set on next gyro sample
+                neutralRoll = Float.NaN
+                scrolling = false
+                scrollCandidateT = -1.0
+            }
             field = value
         }
 
     // -------------------------------------------------------------- stats
 
     @Volatile var pinchCount = 0; private set
-    @Volatile var turnCount = 0; private set
-    @Volatile var lastPinchPeak = 0f; private set
-    @Volatile var lastTurnPeak = 0f; private set
+    @Volatile var rejectedCount = 0; private set
+    @Volatile var lastEvent: PinchEvent? = null; private set
+    @Volatile var lastBurst = 0; private set
     /** Decaying peak of accel change while not pinching (m/s²). */
     @Volatile var noiseLevel = 0f; private set
     /** Max accel change since [resetRecentPeak]. */
     @Volatile var recentPeak = 0f; private set
-    @Volatile var lastRoll = 0f; private set
-    /** Time between the last two detected pinches (ms), -1 if none yet. */
-    @Volatile var lastPinchGapMs = -1.0; private set
-    private var lastPinchT = -1e9
+    /** Wrist roll relative to neutral (degrees), NaN if unknown. */
+    @Volatile var rollOffsetDeg = Float.NaN; private set
+    @Volatile var neutralRollDeg = Float.NaN; private set
+    @Volatile var scrolling = false; private set
+
+    fun resetRecentPeak() { recentPeak = 0f }
+
+    // Calibration: record every jolt above [calibrationMin].
+    class CalibSample(val peak: Float, val gyroPeak: Float, val dir: FloatArray)
+
+    var calibrating = false
+        set(value) {
+            field = value
+            if (value) calibrationSamples.clear()
+        }
+    var calibrationMin = 1f
+    val calibrationSamples = ArrayList<CalibSample>()
 
     // ------------------------------------------------------ screen touch
 
@@ -121,20 +201,6 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
 
     private fun touchSuppressed(t: Double) = touchDown || t < touchSuppressUntil
 
-    fun resetRecentPeak() { recentPeak = 0f }
-
-    // Calibration: collect individual pinch peaks above [calibrationMin].
-    var calibrating = false
-        set(value) {
-            field = value
-            if (value) { calibrationPeaks.clear(); calibInPeak = false }
-        }
-    var calibrationMin = 1f
-    val calibrationPeaks = ArrayList<Float>()
-    private var calibInPeak = false
-    private var calibPeakStart = 0.0
-    private var calibPeakMax = 0f
-
     // -------------------------------------------------------------- state
 
     private val up = floatArrayOf(0f, 0f, 1f)
@@ -143,19 +209,34 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
     private var hasPrevAccel = false
     private var lastGyroMag = 0f
 
-    private var inPinch = false
-    private var pinchStart = 0.0
-    private var pinchPeakTmp = 0f
-    private var pinchRefractoryUntil = -1.0
-    private var pendingClick = false
-    private var clickDeadline = 0.0
+    // Recent accel-change history for the "quiet before" check (~200 Hz → 40 samples ≈ 200 ms).
+    private val histT = DoubleArray(64)
+    private val histD = FloatArray(64)
+    private var histPos = 0
 
-    private var turnLocked = false
-    private var quietStart = -1.0
-    private var lastTurnT = -1e9
-    private var lastTurnSign = 0
-    private var turnPeakTmp = 0f
+    // Pinch candidate being judged.
+    private var inEvent = false
+    private var eventStart = 0.0
+    private var eventPeak = 0f
+    private val eventPeakVec = FloatArray(3)
+    private var eventGyroPeak = 0f
+    private var eventPreMax = 0f
+    private var eventLastBig = 0.0
+    private var refractoryUntil = -1.0
 
+    // Burst of pinches.
+    private var burstCount = 0
+    private var burstDeadline = 0.0
+
+    // Scroll.
+    private var pointingStartT = Double.NaN
+    private var neutralRoll = Float.NaN // radians
+    private var scrollCandidateT = -1.0
+    private var scrollDir = 0
+    private var scrollAcc = 0f
+    private var lastScrollT = -1.0
+
+    // Pointer.
     private var lastGyroT = -1.0
     private var h1 = 1f
     private var h2 = 0f
@@ -173,7 +254,13 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         pending.clear()
         fracX = 0f; fracY = 0f
         smYaw = 0f; smPitch = 0f
-        pendingClick = false
+        burstCount = 0
+    }
+
+    private fun freeze(t: Double, ms: Double) {
+        pending.clear()
+        fracX = 0f; fracY = 0f; smYaw = 0f; smPitch = 0f
+        freezeUntil = max(freezeUntil, t + ms)
     }
 
     // ------------------------------------------------------------- inputs
@@ -205,99 +292,126 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
             hasPrevAccel = true
             return
         }
-        val dx = x - prevAccel[0]; val dy = y - prevAccel[1]; val dz = z - prevAccel[2]
+        val vx = x - prevAccel[0]; val vy = y - prevAccel[1]; val vz = z - prevAccel[2]
         prevAccel[0] = x; prevAccel[1] = y; prevAccel[2] = z
-        val d = sqrt(dx * dx + dy * dy + dz * dz)
-
+        val d = sqrt(vx * vx + vy * vy + vz * vz)
         if (d > recentPeak) recentPeak = d
-        if (calibrating) trackCalibration(tMs, d)
 
-        if (inPinch) {
-            if (d > pinchPeakTmp) pinchPeakTmp = d
-            if (tMs - pinchStart > PINCH_RING_MS) {
-                inPinch = false
-                lastPinchPeak = pinchPeakTmp
+        val thr = if (calibrating) calibrationMin else settings.pinchThreshold
+
+        if (inEvent) {
+            if (d > eventPeak) {
+                eventPeak = d
+                eventPeakVec[0] = vx; eventPeakVec[1] = vy; eventPeakVec[2] = vz
             }
+            if (d > thr * 0.5f) eventLastBig = tMs
+            if (lastGyroMag > eventGyroPeak) eventGyroPeak = lastGyroMag
+            if (tMs - eventStart >= PINCH_EVENT_MS) finishEvent(tMs)
         } else if (d < settings.pinchThreshold) {
             noiseLevel = max(d, noiseLevel * NOISE_DECAY)
         }
 
-        val turning = turnLocked || abs(lastRoll) > settings.turnThreshold * 0.5f
         if (touchSuppressed(tMs)) {
-            pendingClick = false
-        } else if (!inPinch && !calibrating && settings.pinchEnabled && tMs >= pinchRefractoryUntil &&
-            d > settings.pinchThreshold && !turning && lastGyroMag < PINCH_MAX_GYRO
+            burstCount = 0
+            inEvent = false
+        } else if (!inEvent && tMs >= refractoryUntil && d > thr &&
+            (calibrating || (settings.pinchEnabled && !scrolling))
         ) {
-            onPinch(tMs, d)
+            startEvent(tMs, d, vx, vy, vz)
         }
+
+        // History for the "quiet before" check (recorded after the start test).
+        histT[histPos] = tMs
+        histD[histPos] = d
+        histPos = (histPos + 1) % histT.size
+
         tick(tMs)
     }
 
-    private fun trackCalibration(t: Double, d: Float) {
-        if (calibInPeak) {
-            if (d > calibPeakMax) calibPeakMax = d
-            if (t - calibPeakStart > 200.0) {
-                calibInPeak = false
-                calibrationPeaks.add(calibPeakMax)
-            }
-        } else if (d > calibrationMin) {
-            calibInPeak = true
-            calibPeakStart = t
-            calibPeakMax = d
+    private fun startEvent(t: Double, d: Float, vx: Float, vy: Float, vz: Float) {
+        inEvent = true
+        eventStart = t
+        eventPeak = d
+        eventPeakVec[0] = vx; eventPeakVec[1] = vy; eventPeakVec[2] = vz
+        eventGyroPeak = lastGyroMag
+        eventLastBig = t
+        var pre = 0f
+        for (i in histT.indices) {
+            if (histT[i] < t && histT[i] >= t - PINCH_QUIET_BEFORE_MS && histD[i] > pre) pre = histD[i]
         }
+        eventPreMax = pre
+        // Tentatively hold the pointer: whatever this turns out to be, it jolted the watch.
+        if (!calibrating) freeze(t, FREEZE_AFTER_PINCH_MS)
     }
 
-    private fun onPinch(t: Double, d: Float) {
+    private fun finishEvent(t: Double) {
+        inEvent = false
+        refractoryUntil = eventStart + PINCH_REFRACTORY_MS
+        val dir = normalized(eventPeakVec) ?: floatArrayOf(0f, 0f, 1f)
+
+        if (calibrating) {
+            calibrationSamples.add(CalibSample(eventPeak, eventGyroPeak, dir))
+            lastEvent = PinchEvent(eventPeak, eventGyroPeak, -1f, "calib")
+            return
+        }
+
+        val ref = settings.pinchDir
+        val match = if (ref != null) abs(dot(dir, ref)) else -1f
+        val thr = settings.pinchThreshold
+        val verdict = when {
+            eventPreMax > thr * 0.5f -> "busy before"
+            eventLastBig - eventStart > PINCH_SETTLE_MS -> "too long"
+            eventGyroPeak > settings.pinchMaxGyro -> "wrist moved"
+            ref != null && match < settings.pinchMinCos -> "wrong direction"
+            else -> "pinch"
+        }
+        lastEvent = PinchEvent(eventPeak, eventGyroPeak, match, verdict)
+        if (verdict != "pinch") {
+            rejectedCount++
+            return
+        }
         pinchCount++
-        if (lastPinchT > -1e8) lastPinchGapMs = t - lastPinchT
-        lastPinchT = t
-        inPinch = true
-        pinchStart = t
-        pinchPeakTmp = d
-        pinchRefractoryUntil = t + PINCH_REFRACTORY_MS
-        // Throw away motion caused by the pinch itself and hold still briefly.
-        pending.clear()
-        fracX = 0f; fracY = 0f; smYaw = 0f; smPitch = 0f
-        freezeUntil = max(freezeUntil, t + FREEZE_AFTER_PINCH_MS)
-
-        if (pendingClick && t <= clickDeadline) {
-            pendingClick = false
-            if (pointing) sink.click(RIGHT)
-        } else {
-            pendingClick = true
-            clickDeadline = t + settings.doubleWindowMs
-        }
+        burstCount++
+        burstDeadline = eventStart + settings.burstWindowMs
     }
 
+    /** Ends a pinch burst once no further pinch came in time. */
     private fun tick(t: Double) {
-        if (pendingClick && t > clickDeadline) {
-            pendingClick = false
-            if (pointing) sink.click(LEFT)
+        if (burstCount > 0 && !inEvent && t > burstDeadline) {
+            val n = burstCount
+            burstCount = 0
+            lastBurst = n
+            if (!pointing) return
+            when {
+                n == 1 -> sink.click(LEFT)
+                n == 2 -> sink.click(RIGHT)
+                n >= CENTER_PINCHES -> { sink.center(); resetNeutral() }
+                else -> {} // 3–4: ignored
+            }
         }
     }
 
-    /** Calibrated gyroscope sample (rad/s). Drives pointer output. */
+    /** Calibrated gyroscope sample (rad/s). Drives pointer and scroll output. */
     fun onGyro(tMs: Double, wx: Float, wy: Float, wz: Float) {
         val dt = if (lastGyroT < 0) 0f else ((tMs - lastGyroT) / 1000.0).toFloat().coerceIn(0f, 0.05f)
         lastGyroT = tMs
         lastGyroMag = sqrt(wx * wx + wy * wy + wz * wz)
+        if (inEvent && lastGyroMag > eventGyroPeak) eventGyroPeak = lastGyroMag
 
-        // Forearm axis f = +X. Roll = rotation around the forearm.
-        val roll = wx
-        lastRoll = roll
         // Horizontal axis perpendicular to the forearm: h = up × f = (0, up.z, -up.y)
         val hn = hypot(up[1], up[2])
         if (hn > 0.3f) { h1 = up[2] / hn; h2 = -up[1] / hn }
-        // Yaw/pitch of the forearm direction, with roll removed (w_perp = (0, wy, wz)).
+        // Yaw/pitch of the forearm direction, with roll (wx) removed.
         val yaw = wy * up[1] + wz * up[2]
         val pitch = wy * h1 + wz * h2
 
-        handleTurn(tMs, roll, yaw, pitch)
+        if (pointing && pointingStartT.isNaN()) pointingStartT = tMs
+        handleScroll(tMs, dt)
         tick(tMs)
 
         if (!pointing) return
 
-        if (touchSuppressed(tMs)) {
+        if (touchSuppressed(tMs) || scrolling) {
             pending.clear()
             fracX = 0f; fracY = 0f
             smYaw = 0f; smPitch = 0f
@@ -329,45 +443,86 @@ class MotionEngine(val settings: MotionSettings, private val sink: Sink) {
         }
     }
 
+    // ------------------------------------------------------------- scroll
 
-    private fun handleTurn(t: Double, roll: Float, yaw: Float, pitch: Float) {
-        val absRoll = abs(roll)
-        if (absRoll > settings.turnThreshold * 0.5f) {
-            pending.clear()
-            fracX = 0f; fracY = 0f
-            freezeUntil = max(freezeUntil, t + FREEZE_AFTER_TURN_MS)
-        }
-        if (turnLocked) {
-            if (absRoll > turnPeakTmp) turnPeakTmp = absRoll
-            if (absRoll < TURN_QUIET_RATE) {
-                if (quietStart < 0) quietStart = t
-                if (t - quietStart >= TURN_QUIET_MS) {
-                    turnLocked = false
-                    lastTurnPeak = turnPeakTmp
-                }
-            } else {
-                quietStart = -1.0
-            }
+    /** Roll of the watch around the forearm, from gravity (radians), or NaN. */
+    private fun currentRoll(): Float {
+        if (hypot(up[1], up[2]) < ROLL_MIN_COMPONENT) return Float.NaN
+        return atan2(up[1], up[2])
+    }
+
+    private fun wrap(a: Float): Float {
+        var r = a
+        while (r > PI) r -= (2 * PI).toFloat()
+        while (r < -PI) r += (2 * PI).toFloat()
+        return r
+    }
+
+    private fun handleScroll(t: Double, dt: Float) {
+        val roll = currentRoll()
+        if (roll.isNaN() || !pointing) {
+            // Forearm near vertical (roll undefined) or not pointing: keep state, don't judge.
+            rollOffsetDeg = if (roll.isNaN() || neutralRoll.isNaN()) Float.NaN
+            else Math.toDegrees(wrap(roll - neutralRoll).toDouble()).toFloat()
             return
         }
-        if (absRoll > settings.turnThreshold && absRoll > 1.5f * hypot(yaw, pitch)) {
-            val s = if (roll > 0) 1 else -1
-            turnLocked = true
-            quietStart = -1.0
-            turnPeakTmp = absRoll
-            freezeUntil = max(freezeUntil, t + FREEZE_AFTER_TURN_MS)
-            if (lastTurnSign == -s && t - lastTurnT < TURN_RETURN_IGNORE_MS) {
-                // Wrist coming back from the previous turn: no scroll.
-                lastTurnSign = 0
-                return
-            }
-            turnCount++
-            lastTurnT = t
-            lastTurnSign = s
-            // Left wrist, crown toward hand: turning outward (face → down) is roll < 0 → scroll up.
-            var steps = if (roll < 0) settings.scrollStep else -settings.scrollStep
-            if (settings.invertScroll) steps = -steps
-            if (pointing) sink.scroll(steps)
+        val startRad = Math.toRadians(settings.scrollAngleDeg.toDouble()).toFloat()
+        val stopRad = startRad * SCROLL_STOP_FRACTION
+
+        // Learn the neutral wrist angle: start after a grace period, then adapt slowly,
+        // only while inside the neutral band and not scrolling.
+        val sinceStart = t - pointingStartT
+        if (sinceStart < NEUTRAL_GRACE_MS || touchSuppressed(t)) {
+            neutralRoll = roll
+        } else if (!scrolling && abs(wrap(roll - neutralRoll)) < stopRad) {
+            val a = (dt * 1000.0 / NEUTRAL_TAU_MS).toFloat().coerceIn(0f, 1f)
+            neutralRoll = wrap(neutralRoll + a * wrap(roll - neutralRoll))
         }
+        neutralRollDeg = Math.toDegrees(neutralRoll.toDouble()).toFloat()
+
+        val off = wrap(roll - neutralRoll)
+        rollOffsetDeg = Math.toDegrees(off.toDouble()).toFloat()
+        if (sinceStart < NEUTRAL_GRACE_MS || touchSuppressed(t)) {
+            scrolling = false
+            scrollCandidateT = -1.0
+            return
+        }
+
+        if (!scrolling) {
+            if (abs(off) > startRad) {
+                if (scrollCandidateT < 0) scrollCandidateT = t
+                if (t - scrollCandidateT >= SCROLL_DWELL_MS) {
+                    scrolling = true
+                    // Outward (face → down, roll < 0 on a left wrist) scrolls up (+wheel).
+                    scrollDir = if (off < 0) 1 else -1
+                    if (settings.invertScroll) scrollDir = -scrollDir
+                    scrollAcc = 1f // first notch right away
+                    burstCount = 0
+                }
+            } else {
+                scrollCandidateT = -1.0
+            }
+        } else if (abs(off) < stopRad) {
+            scrolling = false
+            scrollCandidateT = -1.0
+            freeze(t, FREEZE_AFTER_SCROLL_MS)
+        }
+
+        if (scrolling) {
+            freeze(t, FREEZE_AFTER_SCROLL_MS)
+            val beyond = max(0f, abs(off) - startRad)
+            val factor = min(1f + beyond / Math.toRadians(30.0).toFloat(), SCROLL_MAX_FACTOR)
+            scrollAcc += settings.scrollRate * factor * dt
+            while (scrollAcc >= 1f) {
+                scrollAcc -= 1f
+                sink.scroll(scrollDir)
+            }
+        }
+    }
+
+    /** Re-learn the neutral wrist angle right now (e.g. after recentring). */
+    fun resetNeutral() {
+        val roll = currentRoll()
+        if (!roll.isNaN()) neutralRoll = roll
     }
 }

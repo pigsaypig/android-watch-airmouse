@@ -164,10 +164,14 @@ class MainActivity : Activity() {
                 connView.setTextColor(Color.YELLOW)
             }
         }
-        if (MotionController.pointing) {
+        if (MotionController.pointing && MotionController.engine.scrolling) {
+            modeView.text = "SCROLLING"
+            modeView.setTextColor(Color.CYAN)
+            hintView.text = "Turn wrist back to stop"
+        } else if (MotionController.pointing) {
             modeView.text = "POINTING"
             modeView.setTextColor(Color.GREEN)
-            hintView.text = "Pinch = click · 2× pinch = right\nTurn wrist = scroll\nHold screen = pause"
+            hintView.text = "Pinch = click · 2× = right · 5× = centre\nHold wrist turned = scroll\nHold screen = pause"
         } else {
             modeView.text = "PAUSED"
             modeView.setTextColor(Color.YELLOW)

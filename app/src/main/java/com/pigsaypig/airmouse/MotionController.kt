@@ -62,6 +62,10 @@ object MotionController : SensorEventListener {
         override fun scroll(steps: Int) {
             HidController.send(0, 0, 0, steps, quiet = true)
         }
+
+        override fun center() {
+            HidController.sendAbsolute(0.5f, 0.5f)
+        }
     }
 
     val engine = MotionEngine(settings, sink)
@@ -161,6 +165,8 @@ object MotionController : SensorEventListener {
 
     // ------------------------------------------------------------ settings
 
+    // Keys carry a "v2" suffix where meaning or units changed, so old saved
+    // values (e.g. the flick threshold in rad/s) are never misread.
     fun load() {
         val p = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE) ?: return
         settings.speed = p.getFloat("speed", settings.speed)
@@ -169,13 +175,19 @@ object MotionController : SensorEventListener {
         settings.invertScroll = p.getBoolean("invertScroll", settings.invertScroll)
         settings.pinchEnabled = p.getBoolean("pinchEnabled", settings.pinchEnabled)
         settings.pinchThreshold = p.getFloat("pinchThreshold", settings.pinchThreshold)
-        settings.turnThreshold = p.getFloat("turnThreshold", settings.turnThreshold)
-        settings.doubleWindowMs = p.getInt("doubleWindowMs", settings.doubleWindowMs)
-        settings.scrollStep = p.getInt("scrollStep", settings.scrollStep)
+        settings.pinchMaxGyro = p.getFloat("pinchMaxGyro_v2", settings.pinchMaxGyro)
+        settings.pinchMinCos = p.getFloat("pinchMinCos_v2", settings.pinchMinCos)
+        settings.pinchDir = if (p.getBoolean("pinchDirSet_v2", false)) floatArrayOf(
+            p.getFloat("pinchDirX_v2", 0f), p.getFloat("pinchDirY_v2", 0f), p.getFloat("pinchDirZ_v2", 1f)
+        ) else null
+        settings.burstWindowMs = p.getInt("burstWindowMs_v2", settings.burstWindowMs)
+        settings.scrollAngleDeg = p.getFloat("scrollAngleDeg_v2", settings.scrollAngleDeg)
+        settings.scrollRate = p.getFloat("scrollRate_v2", settings.scrollRate)
     }
 
     fun save() {
         val p = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE) ?: return
+        val dir = settings.pinchDir
         p.edit()
             .putFloat("speed", settings.speed)
             .putBoolean("invertX", settings.invertX)
@@ -183,9 +195,16 @@ object MotionController : SensorEventListener {
             .putBoolean("invertScroll", settings.invertScroll)
             .putBoolean("pinchEnabled", settings.pinchEnabled)
             .putFloat("pinchThreshold", settings.pinchThreshold)
-            .putFloat("turnThreshold", settings.turnThreshold)
-            .putInt("doubleWindowMs", settings.doubleWindowMs)
-            .putInt("scrollStep", settings.scrollStep)
+            .putFloat("pinchMaxGyro_v2", settings.pinchMaxGyro)
+            .putFloat("pinchMinCos_v2", settings.pinchMinCos)
+            .putBoolean("pinchDirSet_v2", dir != null)
+            .putFloat("pinchDirX_v2", dir?.get(0) ?: 0f)
+            .putFloat("pinchDirY_v2", dir?.get(1) ?: 0f)
+            .putFloat("pinchDirZ_v2", dir?.get(2) ?: 1f)
+            .putInt("burstWindowMs_v2", settings.burstWindowMs)
+            .putFloat("scrollAngleDeg_v2", settings.scrollAngleDeg)
+            .putFloat("scrollRate_v2", settings.scrollRate)
+            .remove("turnThreshold").remove("doubleWindowMs").remove("scrollStep")
             .apply()
     }
 }
